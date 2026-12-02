@@ -222,7 +222,7 @@ function renderQuickMatch(me,hist){
       <div><strong>${esc(me.username)}</strong> · <strong>${me.tokens} tokens</strong> · <span class="muted">${me.wins}W-${me.losses}L-${me.ties}T</span></div>
     </div>
     ${act?`<div style="border:2px solid var(--ink);border-radius:10px;padding:16px;margin:16px 0;background:var(--soft)">
-        <p style="margin:0 0 8px"><strong>Match in progress</strong> (${act.mode==='random1'?'1 random game':'3 random games'} · stake ${act.stake} tokens)</p>
+        <p style="margin:0 0 8px"><strong>Match in progress</strong> (${act.mode==='random1'?'1 random game':'3 random games'} · stake ${act.stake} tokens · going ${act.role==='p2'?'2nd':'1st'})</p>
         <p class="muted" style="margin:0 0 12px">Games: ${act.games.map(g=>GAME_META[g].name).join(', ')}</p>
         <button id="qm-res" style="margin-top:0">Resume match</button>
         <button id="qm-can" class="alt" style="margin-top:0">${act.role==='p1'?'Cancel & refund':'Forfeit match'}</button>
@@ -280,8 +280,7 @@ function renderQuickMatch(me,hist){
       const btn=$('#qm-find');btn.disabled=true;btn.textContent='Matching…';$('#qm-err').textContent='';
       try{
         const m=await rpc('find_or_create_match',{p_mode:$('#qm-mode').value,p_stake:+$('#qm-stake').value});
-        activeMatch={type:'sb',id:m.id,role:m.role,stake:m.stake,seed:m.seed,queue:m.games,idx:0,scores:{}};
-        runMatchStep();
+        showSbMatchReady(m);
       }catch(e){$('#qm-err').textContent=e.message;btn.disabled=false;btn.textContent='Find random match'}
     };
   }
@@ -292,6 +291,27 @@ function renderQuickMatch(me,hist){
   stage.querySelectorAll('.h-can').forEach(b=>b.onclick=async()=>{
     try{await rpc('cancel_my_match',{p_match_id:b.dataset.id});versusHub()}catch(e){alert(e.message)}
   });
+}
+
+function showSbMatchReady(m){
+  const isSecond=m.role==='p2';
+  const opp=m.opponent?`<strong>${esc(m.opponent)}</strong>`:'a waiting opponent';
+  stage.innerHTML=`<div class="center">
+    <h1>${isSecond?'Match Found!':'New Match Created'}</h1>
+    <p>${isSecond
+      ?`You matched with ${opp} and are going <strong>second</strong>. The match will settle as soon as you finish.`
+      :`No open match was waiting, so you created a new match and are going <strong>first</strong>. Once you finish, it waits in the queue for a random opponent.`}</p>
+    <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:14px auto;max-width:380px;text-align:left">
+      <div><strong>Format:</strong> ${m.mode==='random1'?'Random 1 game':'Random 3 games'}</div>
+      <div><strong>Stake:</strong> ${m.stake} tokens</div>
+      <div><strong>Games:</strong> ${m.games.map(g=>GAME_META[g].name).join(', ')}</div>
+    </div>
+    <button id="qm-go">Start ${GAME_META[m.games[0]].name}</button>
+  </div>`;
+  $('#qm-go').onclick=()=>{
+    activeMatch={type:'sb',id:m.id,role:m.role,stake:m.stake,seed:m.seed,queue:m.games,idx:0,scores:{}};
+    runMatchStep();
+  };
 }
 
 function statusLabel(m){
