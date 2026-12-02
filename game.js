@@ -1,19 +1,268 @@
 const $=s=>document.querySelector(s), stage=$('#stage');
 let timer=null;
 const ROUNDS=5;
-const rnd=(a,b)=>a+Math.random()*(b-a);
+
+/* ---------- Seeded RNG & Match State ---------- */
+function hashSeed(str){
+  let h=2166136261>>>0;
+  for(let i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619)}
+  return h>>>0;
+}
+function makeRng(str){
+  let s=hashSeed(String(str))||1;
+  return function(){
+    s=(s+0x6D2B79F5)|0;
+    let t=Math.imul(s^(s>>>15),1|s);
+    t=(t+Math.imul(t^(t>>>7),61|t))^t;
+    return((t^(t>>>14))>>>0)/4294967296;
+  };
+}
+let rng=Math.random;
+const rnd=(a,b)=>a+rng()*(b-a);
+
+const GAME_META={
+  color:   {name:'Color Match',     unit:'pts',   max:500,  higherIsBetter:true},
+  size:    {name:'Size Match',      unit:'pts',   max:500,  higherIsBetter:true},
+  memory:  {name:'Pattern Memory',  unit:'pts',   max:null, higherIsBetter:true},
+  count:   {name:'Quick Count',     unit:'pts',   max:null, higherIsBetter:true},
+  sequence:{name:'Sequence Memory', unit:'steps', max:null, higherIsBetter:true},
+  match:   {name:'Memory Match',    unit:'moves', max:null, higherIsBetter:false},
+  lock:    {name:'Lock Pick',       unit:'hits',  max:null, higherIsBetter:true}
+};
+const GAME_IDS=Object.keys(GAME_META);
+let activeMatch=null;
+
 function best(key,val){try{const k='pgs-'+key;const b=Math.max(+localStorage.getItem(k)||0,val);localStorage.setItem(k,b);return b}catch(e){return val}}
+
+function compareGameScore(id,a,b){
+  if(a===b)return 'tie';
+  return GAME_META[id].higherIsBetter?(a>b?'a':'b'):(a<b?'a':'b');
+}
+function fmtScore(id,v){
+  if(v==null)return '—';
+  const m=GAME_META[id];
+  return m.max?`${v} / ${m.max} ${m.unit}`:`${v} ${m.unit}`;
+}
+function scoreMatch(gameIds,scoresA,scoresB){
+  let ptsA=0,ptsB=0;
+  const rows=gameIds.map(id=>{
+    const a=scoresA[id],b=scoresB[id],w=compareGameScore(id,a,b);
+    if(w==='a')ptsA+=1;
+    else if(w==='b')ptsB+=1;
+    else{ptsA+=0.5;ptsB+=0.5}
+    return{id,a,b,w};
+  });
+  return{rows,ptsA,ptsB,winner:ptsA>ptsB?'a':ptsB>ptsA?'b':'tie'};
+}
+
+function finishGame(id,score,renderSoloEnd){
+  if(!activeMatch){renderSoloEnd();return}
+  activeMatch.scores[id]=score;
+  activeMatch.idx++;
+  const done=activeMatch.idx>=activeMatch.queue.length;
+  const nextName=done?'':GAME_META[activeMatch.queue[activeMatch.idx]].name;
+  stage.innerHTML=`<div class="center">
+    <p class="muted">${GAME_META[id].name} complete (${activeMatch.idx} of ${activeMatch.queue.length})</p>
+    <div class="score">${fmtScore(id,score)}</div>
+    <button id="mnext">${done?'See match result':`Next: ${nextName}`}</button>
+  </div>`;
+  $('#mnext').onclick=done?showMatchDone:runMatchStep;
+}
 
 /* ---------- Router ---------- */
 const games={color:colorGame,size:sizeGame,memory:memoryGame,count:countGame,sequence:sequenceGame,match:matchGame,lock:lockGame};
 function route(){
   clearInterval(timer);
-  const g=games[location.hash.slice(1)];
+  const h=location.hash.slice(1);
+  if(h==='versus'||h.startsWith('versus=')){
+    $('#menu').hidden=true; $('#game').hidden=false;
+    window.scrollTo(0,0);
+    const payload=h.startsWith('versus=')?decodeMatch(h.slice(7)):null;
+    versusScreen(payload);
+    return;
+  }
+  activeMatch=null; rng=Math.random;
+  const g=games[h];
   $('#menu').hidden=!!g; $('#game').hidden=!g;
   window.scrollTo(0,0);
   if(g)g();
 }
 addEventListener('hashchange',route);
+
+/* ---------- Match Test UI (in-memory / link prototype before Supabase) ---------- */
+function cleanSeed(s){return String(s||'').toUpperCase().replace(/[^A-Z0-9_-]/g,'').slice(0,16)}
+function randomSeed(){
+  const chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out='';for(let i=0;i<6;i++)out+=chars[Math.floor(Math.random()*chars.length)];
+  return out;
+}
+function encodeMatch(obj){
+  const bytes=new TextEncoder().encode(JSON.stringify(obj));
+  let bin='';bytes.forEach(b=>bin+=String.fromCharCode(b));
+  return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+function decodeMatch(raw){
+  try{
+    let s=String(raw||'').trim();
+    const idx=s.indexOf('#versus=');
+    if(idx>=0)s=s.slice(idx+8);
+    s=s.replace(/-/g,'+').replace(/_/g,'/');
+    while(s.length%4)s+='=';
+    const bin=atob(s);
+    const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));
+    const obj=JSON.parse(new TextDecoder().decode(bytes));
+    if(!obj||typeof obj.seed!=='string'||!Array.isArray(obj.games)||!obj.games.length)return null;
+    if(!obj.games.every(g=>GAME_META[g]))return null;
+    return{seed:cleanSeed(obj.seed)||randomSeed(),games:obj.games,scores:obj.scores&&typeof obj.scores==='object'?obj.scores:null};
+  }catch(e){return null}
+}
+
+function initMenuMatchBox(){
+  const menu=$('#menu');
+  if(!menu||$('#versus-box'))return;
+  const box=document.createElement('div');
+  box.id='versus-box';
+  box.style.cssText='border:1px solid #ddd;border-radius:10px;padding:16px;margin-top:20px;background:#fafafa';
+  box.innerHTML=`<h2 style="margin:0 0 6px;font-size:18px">Head-to-Head Match (Test)</h2>
+    <p class="muted" style="margin:0 0 12px">Play the same seeded games and compare each game's native score cleanly.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button id="v-new">Set up a match</button>
+      <input id="v-in" type="text" placeholder="Paste challenge link or code" style="flex:1;min-width:180px;padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:14px">
+      <button id="v-join" class="alt">Open</button>
+    </div>`;
+  menu.appendChild(box);
+  $('#v-new').onclick=()=>{location.hash='versus'};
+  $('#v-join').onclick=()=>{
+    const d=decodeMatch($('#v-in').value);
+    if(!d){alert('That does not look like a valid challenge link or code.');return}
+    location.hash='versus='+encodeMatch(d);
+  };
+}
+
+function versusScreen(challenge){
+  if(challenge&&challenge.scores){
+    stage.innerHTML=`<h1>Challenge Received</h1>
+      <p class="muted">Seed: <strong>${challenge.seed}</strong> · ${challenge.games.length} ${challenge.games.length===1?'game':'games'}: ${challenge.games.map(g=>GAME_META[g].name).join(', ')}</p>
+      <p class="muted">You will play the exact same seeded rounds. Each game uses its own scoring, and winning more games wins the match.</p>
+      <button id="v-go">Play challenge</button> <button class="alt" onclick="location.hash=''">All games</button>`;
+    $('#v-go').onclick=()=>{
+      activeMatch={seed:challenge.seed,queue:challenge.games.slice(),idx:0,scores:{},opponent:challenge.scores};
+      runMatchStep();
+    };
+    return;
+  }
+  const initSeed=challenge?challenge.seed:randomSeed();
+  const initGames=challenge?new Set(challenge.games):new Set(['color','size','memory']);
+  stage.innerHTML=`<h1>Match Setup (Test)</h1>
+    <p class="muted">Pick which games are in the match and a shared seed. Both players get the exact same rounds while keeping each game's own scoring.</p>
+    <div style="margin:14px 0">
+      <label for="m-seed"><strong>Match seed</strong></label><br>
+      <div style="display:flex;gap:8px;margin-top:6px">
+        <input id="m-seed" type="text" value="${initSeed}" maxlength="16" style="padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:15px;width:150px">
+        <button id="m-rnd" class="alt" type="button">New seed</button>
+      </div>
+    </div>
+    <div style="margin:14px 0">
+      <strong>Games</strong>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 10px">
+        <button id="p-all" class="alt" type="button">All 7</button>
+        <button id="p-3" class="alt" type="button">Random 3</button>
+        <button id="p-1" class="alt" type="button">Random 1</button>
+      </div>
+      <div id="m-list" style="display:grid;gap:6px">
+        ${GAME_IDS.map(id=>`<label style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border:1px solid #e5e5e5;border-radius:6px;cursor:pointer">
+          <span><input type="checkbox" value="${id}" ${initGames.has(id)?'checked':''}> ${GAME_META[id].name}</span>
+          <span class="muted" style="font-size:13px">${GAME_META[id].higherIsBetter?'higher':'lower'} ${GAME_META[id].unit}</span>
+        </label>`).join('')}
+      </div>
+    </div>
+    <button id="m-start">Start match</button> <button class="alt" onclick="location.hash=''">All games</button>`;
+  $('#m-rnd').onclick=()=>{$('#m-seed').value=randomSeed()};
+  const setChecks=ids=>stage.querySelectorAll('#m-list input').forEach(c=>{c.checked=ids.includes(c.value)});
+  $('#p-all').onclick=()=>setChecks(GAME_IDS);
+  $('#p-3').onclick=()=>{const a=GAME_IDS.slice().sort(()=>Math.random()-.5);setChecks(a.slice(0,3))};
+  $('#p-1').onclick=()=>setChecks([GAME_IDS[Math.floor(Math.random()*GAME_IDS.length)]]);
+  $('#m-start').onclick=()=>{
+    const queue=[...stage.querySelectorAll('#m-list input:checked')].map(c=>c.value);
+    if(!queue.length){alert('Pick at least one game.');return}
+    const seed=cleanSeed($('#m-seed').value)||randomSeed();
+    activeMatch={seed,queue,idx:0,scores:{},opponent:null};
+    runMatchStep();
+  };
+}
+
+function runMatchStep(){
+  const id=activeMatch.queue[activeMatch.idx];
+  rng=makeRng(`${activeMatch.seed}:${id}`);
+  games[id]();
+}
+
+function showMatchDone(){
+  rng=Math.random;
+  const m=activeMatch;
+  const myCode=encodeMatch({seed:m.seed,games:m.queue,scores:m.scores});
+  const myLink=`${location.origin}${location.pathname}#versus=${myCode}`;
+  if(m.opponent){
+    renderScorecard(m.queue,m.scores,m.opponent,myCode);
+    return;
+  }
+  stage.innerHTML=`<h1>Your Run Is Done</h1>
+    <p class="muted">Seed: <strong>${m.seed}</strong>. Send the challenge link to Player B (or open it in another tab) so they play the exact same rounds.</p>
+    <div style="border:1px solid #e5e5e5;border-radius:8px;padding:12px;margin:12px 0">
+      ${m.queue.map(id=>`<div style="display:flex;justify-content:space-between;padding:4px 0"><span>${GAME_META[id].name}</span><strong>${fmtScore(id,m.scores[id])}</strong></div>`).join('')}
+    </div>
+    <p style="margin:12px 0 4px"><strong>Challenge link for Player B</strong></p>
+    <div style="display:flex;gap:8px;margin-bottom:14px">
+      <input id="m-link" type="text" readonly value="${myLink}" style="flex:1;padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:13px">
+      <button id="m-copy" type="button">Copy</button>
+    </div>
+    <p style="margin:14px 0 4px"><strong>Compare when Player B finishes</strong></p>
+    <div style="display:flex;gap:8px;margin-bottom:16px">
+      <input id="m-opp" type="text" placeholder="Paste Player B's result code" style="flex:1;padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:14px">
+      <button id="m-cmp" type="button">Compare</button>
+    </div>
+    <button class="alt" onclick="location.hash=''">All games</button>`;
+  $('#m-copy').onclick=async()=>{
+    const inp=$('#m-link');inp.select();
+    try{await navigator.clipboard.writeText(inp.value);$('#m-copy').textContent='Copied'}catch(e){}
+  };
+  $('#m-cmp').onclick=()=>{
+    const opp=decodeMatch($('#m-opp').value);
+    if(!opp||!opp.scores||opp.seed!==m.seed||opp.games.join(',')!==m.queue.join(',')){
+      alert('Result code does not match this seed and game list.');return;
+    }
+    renderScorecard(m.queue,m.scores,opp.scores,null);
+  };
+}
+
+function renderScorecard(queue,myScores,oppScores,myCode){
+  const res=scoreMatch(queue,myScores,oppScores);
+  const title=res.winner==='a'?'You win!':res.winner==='b'?'Opponent wins':'Tie match';
+  const sub=res.winner==='tie'?'Equal game wins — stakes would be refunded.':`Final match score: ${res.ptsA} – ${res.ptsB} in games won.`;
+  stage.innerHTML=`<div class="center"><h1>${title}</h1><div class="score">${res.ptsA} – ${res.ptsB}</div><p class="muted">${sub}</p></div>
+    <div style="border:1px solid #e5e5e5;border-radius:8px;padding:12px;margin:14px 0">
+      <div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;font-weight:700;padding-bottom:6px;border-bottom:1px solid #eee">
+        <span>Game</span><span>You</span><span>Them</span><span>Result</span>
+      </div>
+      ${res.rows.map(r=>`<div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;padding:6px 0;border-bottom:1px solid #f4f4f4;font-size:14px">
+        <span>${GAME_META[r.id].name}</span>
+        <span>${fmtScore(r.id,r.a)}</span>
+        <span>${fmtScore(r.id,r.b)}</span>
+        <strong>${r.w==='a'?'Win':r.w==='b'?'Loss':'Tie'}</strong>
+      </div>`).join('')}
+    </div>
+    ${myCode?`<p style="margin:12px 0 4px"><strong>Your result code (send back to Player A)</strong></p>
+      <div style="display:flex;gap:8px;margin-bottom:16px">
+        <input id="b-code" type="text" readonly value="${myCode}" style="flex:1;padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:13px">
+        <button id="b-copy" type="button">Copy</button>
+      </div>`:''}
+    <div class="center"><button id="m-again">New match</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+  if(myCode)$('#b-copy').onclick=async()=>{
+    const inp=$('#b-code');inp.select();
+    try{await navigator.clipboard.writeText(inp.value);$('#b-copy').textContent='Copied'}catch(e){}
+  };
+  $('#m-again').onclick=()=>{activeMatch=null;location.hash='versus'};
+}
 
 /* ---------- Color Match ---------- */
 function hsv2rgb(h,s,v){const f=n=>{const k=(n+h/60)%6;return (v-v*s*Math.max(0,Math.min(k,4-k,1)))*255};return[f(5),f(3),f(1)]}
@@ -39,8 +288,7 @@ function colorGame(){
   $('#go').onclick=next;
   function next(){
     round++;
-    target=[hsv2rgb(rnd(0,360),rnd(.35,1),rnd(.35,1))];
-    target=target[0];
+    target=hsv2rgb(rnd(0,360),rnd(.35,1),rnd(.35,1));
     stage.innerHTML=`<p class="muted center">Round ${round} of ${ROUNDS}. Remember this color.</p>
       <div class="swatch" style="background:${rgbCss(target)}"></div><p class="big center" id="t">3</p>`;
     let n=3;
@@ -88,11 +336,13 @@ function colorGame(){
     $('#nx').onclick=last?end:next;
   }
   function end(){
-    const b=best('color',total);
-    stage.innerHTML=`<div class="center"><h1>Final score</h1><div class="score">${total} / ${ROUNDS*100}</div>
-      <p class="muted">Your best: ${b}</p>
-      <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
-    $('#again').onclick=colorGame;
+    finishGame('color',total,()=>{
+      const b=best('color',total);
+      stage.innerHTML=`<div class="center"><h1>Final score</h1><div class="score">${total} / ${ROUNDS*100}</div>
+        <p class="muted">Your best: ${b}</p>
+        <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+      $('#again').onclick=colorGame;
+    });
   }
 }
 
@@ -130,7 +380,7 @@ function sizeGame(){
   $('#go').onclick=next;
   function pick(){
     for(;;){
-      const a=THINGS[Math.floor(Math.random()*THINGS.length)],b=THINGS[Math.floor(Math.random()*THINGS.length)];
+      const a=THINGS[Math.floor(rng()*THINGS.length)],b=THINGS[Math.floor(rng()*THINGS.length)];
       const r=b[2]/a[2];
       if(a===b||used.has(a[0])||used.has(b[0])||r>15||r<1/15||(r>.9&&r<1.1))continue;
       used.add(a[0]);used.add(b[0]);return[a,b,r];
@@ -175,11 +425,13 @@ function sizeGame(){
     $('#nx').onclick=last?end:next;
   }
   function end(){
-    const bs=best('size',total);
-    stage.innerHTML=`<div class="center"><h1>Final score</h1><div class="score">${total} / ${ROUNDS*100}</div>
-      <p class="muted">Your best: ${bs}</p>
-      <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
-    $('#again').onclick=sizeGame;
+    finishGame('size',total,()=>{
+      const bs=best('size',total);
+      stage.innerHTML=`<div class="center"><h1>Final score</h1><div class="score">${total} / ${ROUNDS*100}</div>
+        <p class="muted">Your best: ${bs}</p>
+        <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+      $('#again').onclick=sizeGame;
+    });
   }
 }
 
@@ -197,7 +449,7 @@ function memoryGame(){
   function next(){
     k=Math.max(2,Math.floor(size*size*.4));
     lit=new Set();
-    while(lit.size<k)lit.add(Math.floor(Math.random()*size*size));
+    while(lit.size<k)lit.add(Math.floor(rng()*size*size));
     stage.innerHTML=status()+`<p class="center"><strong>Memorize the lit squares</strong></p>`+grid(i=>lit.has(i)?'on':'');
     timer=setTimeout(guess,Math.min(4500,1000+400*k));
   }
@@ -228,11 +480,13 @@ function memoryGame(){
     $('#nx').onclick=over?end:next;
   }
   function end(){
-    const b=best('memory',score);
-    stage.innerHTML=`<div class="center"><h1>Game over</h1><div class="score">${score} points</div>
-      <p class="muted">You reached ${size}×${size}. Your best: ${b}</p>
-      <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
-    $('#again').onclick=memoryGame;
+    finishGame('memory',score,()=>{
+      const b=best('memory',score);
+      stage.innerHTML=`<div class="center"><h1>Game over</h1><div class="score">${score} points</div>
+        <p class="muted">You reached ${size}×${size}. Your best: ${b}</p>
+        <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+      $('#again').onclick=memoryGame;
+    });
   }
 }
 
@@ -250,10 +504,10 @@ function countGame(){
     Array.from({length:size*size},(_,i)=>`<button class="cell ${cls(i)}" disabled aria-label="Square ${i+1}"></button>`).join('')}</div>`;
   function ready(){
     const total=size*size;
-    do{k=1+Math.floor(Math.random()*(total-1))}while(k===last);  /* never the same count twice in a row */
+    do{k=1+Math.floor(rng()*(total-1))}while(k===last);  /* never the same count twice in a row */
     last=k;
     lit=new Set();
-    while(lit.size<k)lit.add(Math.floor(Math.random()*total));
+    while(lit.size<k)lit.add(Math.floor(rng()*total));
     stage.innerHTML=status()+grid(()=>'')+`<p class="center muted">Ready? The squares light up for a split second.</p>
       <div class="center"><button id="fl">Flash</button></div>`;
     $('#fl').onclick=()=>{
@@ -288,11 +542,13 @@ function countGame(){
     $('#nx').onclick=over?end:ready;
   }
   function end(){
-    const b=best('count',score);
-    stage.innerHTML=`<div class="center"><h1>${finished?'You finished!':'Game over'}</h1><div class="score">${score} points</div>
-      <p class="muted">${finished?`You cleared every grid up to ${MAXSIZE}×${MAXSIZE}.`:`You reached ${size}×${size}.`} Your best: ${b}</p>
-      <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
-    $('#again').onclick=countGame;
+    finishGame('count',score,()=>{
+      const b=best('count',score);
+      stage.innerHTML=`<div class="center"><h1>${finished?'You finished!':'Game over'}</h1><div class="score">${score} points</div>
+        <p class="muted">${finished?`You cleared every grid up to ${MAXSIZE}×${MAXSIZE}.`:`You reached ${size}×${size}.`} Your best: ${b}</p>
+        <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+      $('#again').onclick=countGame;
+    });
   }
 }
 
@@ -314,7 +570,7 @@ function sequenceGame(){
   const say=t=>{const m=$('#msg');if(m)m.innerHTML=`<strong>${t}</strong>`};
   const flash=(i,ms)=>{const p=stage.querySelectorAll('.pad')[i];if(!p)return;p.classList.add('lit');setTimeout(()=>p.classList.remove('lit'),ms)};
   function next(){
-    seq.push(Math.floor(Math.random()*4));pos=0;locked=true;
+    seq.push(Math.floor(rng()*4));pos=0;locked=true;
     $('#sm').classList.add('locked');
     $('#st').textContent=`Round ${seq.length}. Score ${seq.length-1}.`;
     say('Watch…');
@@ -343,11 +599,14 @@ function sequenceGame(){
     }
   }
   function end(){
-    const score=seq.length-1,b=best('sequence',score);
-    stage.innerHTML=`<div class="center"><h1>Game over</h1><div class="score">${score}</div>
-      <p class="muted">${score===1?'step':'steps'} repeated correctly. Your best: ${b}</p>
-      <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
-    $('#again').onclick=sequenceGame;
+    const score=seq.length-1;
+    finishGame('sequence',score,()=>{
+      const b=best('sequence',score);
+      stage.innerHTML=`<div class="center"><h1>Game over</h1><div class="score">${score}</div>
+        <p class="muted">${score===1?'step':'steps'} repeated correctly. Your best: ${b}</p>
+        <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+      $('#again').onclick=sequenceGame;
+    });
   }
 }
 
@@ -356,7 +615,7 @@ function matchGame(){
   /* [columns, rows] for each level. Add or remove levels here. Cards must be an even number. */
   const LEVELS=[[2,2],[3,2],[4,2],[4,3],[4,4],[5,4],[6,4],[6,5]];
   const POOL=["🍎","🍌","🍇","🍉","🍓","🍒","🥝","🍕","🚗","🚀","⚽","🎸","🐶","🐱","🐸","🐼","🦊","🌵","🌻","⭐"];
-  const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
+  const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
   let lv=0,totalMoves=0,totalTarget=0;
   /* Target moves for a level: 2 per pair. A player with a very good memory averages about 1.6 per pair, so this gives 25% breathing room. */
   const target=pairs=>pairs*2;
@@ -402,12 +661,14 @@ function matchGame(){
     }
   }
   function end(){
-    const b=bestLow(totalMoves);
-    stage.innerHTML=`<div class="center"><h1>All levels cleared!</h1><div class="score">${totalMoves} moves</div>
-      <p>${totalMoves<=totalTarget?'You beat the combined target of':'The combined target was'} ${totalTarget} moves.</p>
-      <p class="muted">Your fewest total moves: ${b}</p>
-      <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
-    $('#again').onclick=matchGame;
+    finishGame('match',totalMoves,()=>{
+      const b=bestLow(totalMoves);
+      stage.innerHTML=`<div class="center"><h1>All levels cleared!</h1><div class="score">${totalMoves} moves</div>
+        <p>${totalMoves<=totalTarget?'You beat the combined target of':'The combined target was'} ${totalTarget} moves.</p>
+        <p class="muted">Your fewest total moves: ${b}</p>
+        <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+      $('#again').onclick=matchGame;
+    });
   }
 }
 
@@ -429,7 +690,7 @@ function lockGame(){
     let th=-Math.PI/2,dir=1,speed=START_SPEED,hw=START_HALF,score=0,phi=0,state='ready',dead=false,last=0;
     const norm=a=>{a%=TAU;return a<0?a+TAU:a};
     const diff=(a,b)=>{const d=norm(a-b);return d>Math.PI?TAU-d:d};
-    const newTarget=()=>{phi=norm(th+dir*(1.2+Math.random()*3.6))};
+    const newTarget=()=>{phi=norm(th+dir*(1.2+rng()*3.6))};
     newTarget();
     function draw(){
       ctx.clearRect(0,0,320,320);
@@ -467,13 +728,16 @@ function lockGame(){
     document.addEventListener('keydown',lockKey);
     requestAnimationFrame(loop);
     function end(){
-      const b=best('lock',score);
-      stage.innerHTML=`<div class="center"><h1>Jammed!</h1><div class="score">${score}</div>
-        <p class="muted">${score===1?'lock picked':'locks picked'} in a row. Your best: ${b}</p>
-        <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
-      $('#again').onclick=lockGame;
+      finishGame('lock',score,()=>{
+        const b=best('lock',score);
+        stage.innerHTML=`<div class="center"><h1>Jammed!</h1><div class="score">${score}</div>
+          <p class="muted">${score===1?'lock picked':'locks picked'} in a row. Your best: ${b}</p>
+          <button id="again">Play again</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+        $('#again').onclick=lockGame;
+      });
     }
   }
 }
 
+initMenuMatchBox();
 route();
