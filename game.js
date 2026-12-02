@@ -2,7 +2,12 @@ const $=s=>document.querySelector(s), stage=$('#stage');
 let timer=null;
 const ROUNDS=5;
 
-/* ---------- Seeded RNG & Match State ---------- */
+/* ---------- Supabase Config ---------- */
+const SB_URL='https://rdvjuwqjwtkscmfawemj.supabase.co';
+const SB_KEY='sb_publishable_SEwQrnuv_yMlJAR4LKsu8g_MvsG3FIX';
+const sbReady=()=>SB_URL.startsWith('https://')&&!SB_KEY.startsWith('PASTE_');
+
+/* ---------- Seeded RNG & Game Registry ---------- */
 function hashSeed(str){
   let h=2166136261>>>0;
   for(let i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619)}
@@ -33,28 +38,63 @@ const GAME_IDS=Object.keys(GAME_META);
 let activeMatch=null;
 
 function best(key,val){try{const k='pgs-'+key;const b=Math.max(+localStorage.getItem(k)||0,val);localStorage.setItem(k,b);return b}catch(e){return val}}
-
-function compareGameScore(id,a,b){
-  if(a===b)return 'tie';
-  return GAME_META[id].higherIsBetter?(a>b?'a':'b'):(a<b?'a':'b');
-}
-function fmtScore(id,v){
-  if(v==null)return '—';
-  const m=GAME_META[id];
-  return m.max?`${v} / ${m.max} ${m.unit}`:`${v} ${m.unit}`;
-}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function compareGameScore(id,a,b){if(a===b)return 'tie';return GAME_META[id].higherIsBetter?(a>b?'a':'b'):(a<b?'a':'b')}
+function fmtScore(id,v){if(v==null)return '—';const m=GAME_META[id];return m.max?`${v} / ${m.max} ${m.unit}`:`${v} ${m.unit}`}
 function scoreMatch(gameIds,scoresA,scoresB){
   let ptsA=0,ptsB=0;
   const rows=gameIds.map(id=>{
     const a=scoresA[id],b=scoresB[id],w=compareGameScore(id,a,b);
-    if(w==='a')ptsA+=1;
-    else if(w==='b')ptsB+=1;
-    else{ptsA+=0.5;ptsB+=0.5}
+    if(w==='a')ptsA+=1;else if(w==='b')ptsB+=1;else{ptsA+=0.5;ptsB+=0.5}
     return{id,a,b,w};
   });
   return{rows,ptsA,ptsB,winner:ptsA>ptsB?'a':ptsB>ptsA?'b':'tie'};
 }
 
+/* ---------- Supabase HTTP Client ---------- */
+const SB_SESS_KEY='pgs-sb-session';
+function getSess(){try{return JSON.parse(localStorage.getItem(SB_SESS_KEY)||'null')}catch(e){return null}}
+function setSess(s){try{if(s)localStorage.setItem(SB_SESS_KEY,JSON.stringify(s));else localStorage.removeItem(SB_SESS_KEY)}catch(e){}}
+const cleanUser=u=>String(u||'').trim().toLowerCase().replace(/[^a-z0-9_]/g,'').slice(0,20);
+const userEmail=u=>`${cleanUser(u)}@puzzlegame.example`;
+
+async function sbAuth(path,body){
+  const r=await fetch(`${SB_URL}/auth/v1/${path}`,{
+    method:'POST',
+    headers:{'apikey':SB_KEY,'Content-Type':'application/json'},
+    body:JSON.stringify(body)
+  });
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.msg||d.error_description||d.error||'Auth failed');
+  if(d.access_token)setSess({access_token:d.access_token,refresh_token:d.refresh_token});
+  return d;
+}
+async function refreshSess(){
+  const s=getSess();
+  if(!s||!s.refresh_token){setSess(null);return null}
+  try{return await sbAuth('token?grant_type=refresh_token',{refresh_token:s.refresh_token})}
+  catch(e){setSess(null);return null}
+}
+async function rpc(fn,params={},requireAuth=true){
+  if(!sbReady())throw new Error('Supabase keys are not set in game.js yet.');
+  let s=getSess();
+  if(requireAuth&&(!s||!s.access_token))throw new Error('Please sign in first.');
+  const call=tok=>{
+    const h={'apikey':SB_KEY,'Content-Type':'application/json'};
+    if(tok)h['Authorization']='Bearer '+tok;
+    return fetch(`${SB_URL}/rest/v1/rpc/${fn}`,{method:'POST',headers:h,body:JSON.stringify(params)});
+  };
+  let r=await call(s?.access_token);
+  if(r.status===401&&s?.refresh_token){
+    const ns=await refreshSess();
+    if(ns?.access_token)r=await call(ns.access_token);
+  }
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.message||d.hint||d.error||'Server error');
+  return d;
+}
+
+/* ---------- Match Finish Hook ---------- */
 function finishGame(id,score,renderSoloEnd){
   if(lockKey){document.removeEventListener('keydown',lockKey);lockKey=null}
   if(!activeMatch){renderSoloEnd();return}
@@ -65,9 +105,9 @@ function finishGame(id,score,renderSoloEnd){
   stage.innerHTML=`<div class="center">
     <p class="muted">${GAME_META[id].name} complete (${activeMatch.idx} of ${activeMatch.queue.length})</p>
     <div class="score">${fmtScore(id,score)}</div>
-    <button id="mnext">${done?'See match result':`Next: ${nextName}`}</button>
+    <button id="mnext">${done?(activeMatch.type==='sb'?'Submit match':'See match result'):`Next: ${nextName}`}</button>
   </div>`;
-  $('#mnext').onclick=done?showMatchDone:runMatchStep;
+  $('#mnext').onclick=done?(activeMatch.type==='sb'?submitSbMatch:showFriendDone):runMatchStep;
 }
 
 /* ---------- Router ---------- */
@@ -75,12 +115,20 @@ const games={color:colorGame,size:sizeGame,memory:memoryGame,count:countGame,seq
 function route(){
   clearInterval(timer);
   const h=location.hash.slice(1);
-  if(h==='versus'||h.startsWith('versus=')){
-    $('#menu').hidden=true; $('#game').hidden=false;
-    window.scrollTo(0,0);
-    const payload=h.startsWith('versus=')?decodeMatch(h.slice(7)):null;
-    versusScreen(payload);
-    return;
+  if(h==='versus'){
+    $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
+    activeMatch=null; rng=Math.random;
+    versusHub(); return;
+  }
+  if(h==='admin'){
+    $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
+    activeMatch=null; rng=Math.random;
+    adminScreen(); return;
+  }
+  if(h==='friend'||h.startsWith('friend=')){
+    $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
+    activeMatch=null; rng=Math.random;
+    friendScreen(h.startsWith('friend=')?decodeMatch(h.slice(7)):null); return;
   }
   activeMatch=null; rng=Math.random;
   const g=games[h];
@@ -90,7 +138,309 @@ function route(){
 }
 addEventListener('hashchange',route);
 
-/* ---------- Match Test UI (link prototype before Supabase) ---------- */
+/* ---------- Menu Injection ---------- */
+function initMenuMatchBox(){
+  const wrap=$('#menu .wrap');
+  if(!wrap||$('#versus-box'))return;
+  const box=document.createElement('div');
+  box.id='versus-box';
+  box.style.cssText='border:1px solid var(--line);border-radius:10px;padding:24px;background:#fff;margin-bottom:16px';
+  box.innerHTML=`<h3 style="margin:0 0 6px;font-size:20px">Multiplayer Matches</h3>
+    <p class="muted" style="margin:0 0 14px">Play random opponents for tokens, challenge a friend by link, or open the admin monitor.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button id="v-qm" style="margin-top:0">Quick Match</button>
+      <button id="v-fr" class="alt" style="margin-top:0">Challenge a friend</button>
+      <button id="v-ad" class="alt" style="margin-top:0">Admin</button>
+    </div>`;
+  const spacer=wrap.querySelector('.spacer');
+  if(spacer)wrap.insertBefore(box,spacer);else wrap.appendChild(box);
+  $('#v-qm').onclick=()=>{location.hash='versus'};
+  $('#v-fr').onclick=()=>{location.hash='friend'};
+  $('#v-ad').onclick=()=>{location.hash='admin'};
+}
+
+function runMatchStep(){
+  const id=activeMatch.queue[activeMatch.idx];
+  rng=makeRng(`${activeMatch.seed}:${id}`);
+  games[id]();
+}
+
+/* ---------- Quick Match (Supabase) ---------- */
+async function versusHub(){
+  if(!sbReady()){
+    stage.innerHTML=`<h1>Quick Match</h1>
+      <p class="muted">Paste your Supabase <strong>Project URL</strong> and <strong>anon key</strong> into <code>SB_URL</code> and <code>SB_KEY</code> at the top of <code>game.js</code> to enable random matchmaking and tokens.</p>
+      <button onclick="location.hash='friend'">Use friend link mode instead</button> <button class="alt" onclick="location.hash=''">All games</button>`;
+    return;
+  }
+  const s=getSess();
+  if(!s){renderAuth();return}
+  stage.innerHTML=`<h1>Quick Match</h1><p class="muted">Loading your account…</p>`;
+  try{
+    const me=await rpc('get_me');
+    const hist=await rpc('get_my_matches');
+    renderQuickMatch(me,hist);
+  }catch(e){
+    setSess(null);
+    renderAuth(e.message);
+  }
+}
+
+function renderAuth(errMsg){
+  stage.innerHTML=`<h1>Sign in for Quick Match</h1>
+    <p class="muted">Solo games never need an account. Sign in with a username and password to match with random players and use tokens (new accounts start with 500 tokens).</p>
+    ${errMsg?`<p style="color:#c62828">${esc(errMsg)}</p>`:''}
+    <div style="display:grid;gap:10px;max-width:320px;margin:16px 0">
+      <input id="a-u" type="text" placeholder="Username (letters, numbers, _)" autocomplete="username" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
+      <input id="a-p" type="password" placeholder="Password (min 6 characters)" autocomplete="current-password" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
+    </div>
+    <p id="a-err" style="color:#c62828;margin:6px 0"></p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button id="a-in" style="margin-top:0">Sign in</button>
+      <button id="a-up" class="alt" style="margin-top:0">Create account</button>
+      <button class="alt" style="margin-top:0" onclick="location.hash=''">All games</button>
+    </div>`;
+  const go=async isUp=>{
+    const u=cleanUser($('#a-u').value),p=$('#a-p').value;
+    if(u.length<3){$('#a-err').textContent='Username must be at least 3 letters/numbers.';return}
+    if(p.length<6){$('#a-err').textContent='Password must be at least 6 characters.';return}
+    $('#a-err').textContent='';
+    try{
+      if(isUp)await sbAuth('signup',{email:userEmail(u),password:p,data:{username:u}});
+      else await sbAuth('token?grant_type=password',{email:userEmail(u),password:p});
+      versusHub();
+    }catch(e){$('#a-err').textContent=e.message}
+  };
+  $('#a-in').onclick=()=>go(false);
+  $('#a-up').onclick=()=>go(true);
+}
+
+function renderQuickMatch(me,hist){
+  const act=me.active_match;
+  stage.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
+      <h1 style="margin:0">Quick Match</h1>
+      <div><strong>${esc(me.username)}</strong> · <strong>${me.tokens} tokens</strong> · <span class="muted">${me.wins}W-${me.losses}L-${me.ties}T</span></div>
+    </div>
+    ${act?`<div style="border:2px solid var(--ink);border-radius:10px;padding:16px;margin:16px 0;background:var(--soft)">
+        <p style="margin:0 0 8px"><strong>Match in progress</strong> (${act.mode==='random1'?'1 random game':'3 random games'} · stake ${act.stake} tokens)</p>
+        <p class="muted" style="margin:0 0 12px">Games: ${act.games.map(g=>GAME_META[g].name).join(', ')}</p>
+        <button id="qm-res" style="margin-top:0">Resume match</button>
+        <button id="qm-can" class="alt" style="margin-top:0">${act.role==='p1'?'Cancel & refund':'Forfeit match'}</button>
+      </div>`:`
+      <div style="border:1px solid var(--line);border-radius:10px;padding:18px;margin:16px 0">
+        <p class="muted" style="margin:0 0 12px">Pairs you with a random open opponent on the same seed. Each game keeps its own scoring; winning more games wins the pot.</p>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+          <div><label for="qm-mode"><strong>Format</strong></label><br>
+            <select id="qm-mode" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;margin-top:4px">
+              <option value="random3">Random 3 games</option>
+              <option value="random1">Random 1 game</option>
+            </select>
+          </div>
+          <div><label for="qm-stake"><strong>Stake</strong></label><br>
+            <select id="qm-stake" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;margin-top:4px">
+              <option value="0">Free (0 tokens)</option>
+              <option value="10">10 tokens</option>
+              <option value="50" selected>50 tokens</option>
+              <option value="100">100 tokens</option>
+            </select>
+          </div>
+        </div>
+        <p id="qm-err" style="color:#c62828;margin:4px 0"></p>
+        <button id="qm-find" style="margin-top:4px">Find random match</button>
+      </div>`}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px">
+      <button id="qm-ref" class="alt" style="margin-top:0">Refresh</button>
+      <button id="qm-ad" class="alt" style="margin-top:0">Admin panel</button>
+      <button id="qm-out" class="alt" style="margin-top:0">Sign out</button>
+    </div>
+    <h3 style="margin:16px 0 8px">Your recent matches</h3>
+    ${hist.length?`<div style="display:grid;gap:8px">${hist.map((m,i)=>`
+      <div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div>
+          <strong>${m.games.map(g=>GAME_META[g].name).join(', ')}</strong> · <span class="muted">Stake ${m.stake}</span><br>
+          <span class="muted" style="font-size:13px">${esc(m.p1_username)} vs ${m.p2_username?esc(m.p2_username):'(waiting for opponent)'} · ${statusLabel(m)}</span>
+        </div>
+        <div style="display:flex;gap:6px">
+          ${m.status==='done'&&m.result_summary&&!m.result_summary.forfeit?`<button class="alt h-view" data-i="${i}" style="margin-top:0;padding:6px 12px">Scores</button>`:''}
+          ${m.status==='open'&&m.you_are==='p1'?`<button class="alt h-can" data-id="${m.id}" style="margin-top:0;padding:6px 12px">Cancel</button>`:''}
+        </div>
+      </div>`).join('')}</div>`:`<p class="muted">No matches yet.</p>`}`;
+
+  if(act){
+    $('#qm-res').onclick=()=>{
+      activeMatch={type:'sb',id:act.id,role:act.role,stake:act.stake,seed:act.seed,queue:act.games,idx:0,scores:{}};
+      runMatchStep();
+    };
+    $('#qm-can').onclick=async()=>{
+      if(act.role==='p2'&&!confirm('Forfeit this match to your opponent?'))return;
+      try{await rpc('cancel_my_match',{p_match_id:act.id});versusHub()}catch(e){alert(e.message)}
+    };
+  }else{
+    $('#qm-find').onclick=async()=>{
+      const btn=$('#qm-find');btn.disabled=true;btn.textContent='Matching…';$('#qm-err').textContent='';
+      try{
+        const m=await rpc('find_or_create_match',{p_mode:$('#qm-mode').value,p_stake:+$('#qm-stake').value});
+        activeMatch={type:'sb',id:m.id,role:m.role,stake:m.stake,seed:m.seed,queue:m.games,idx:0,scores:{}};
+        runMatchStep();
+      }catch(e){$('#qm-err').textContent=e.message;btn.disabled=false;btn.textContent='Find random match'}
+    };
+  }
+  $('#qm-ref').onclick=versusHub;
+  $('#qm-ad').onclick=()=>{location.hash='admin'};
+  $('#qm-out').onclick=()=>{setSess(null);versusHub()};
+  stage.querySelectorAll('.h-view').forEach(b=>b.onclick=()=>renderSbSummary(hist[+b.dataset.i]));
+  stage.querySelectorAll('.h-can').forEach(b=>b.onclick=async()=>{
+    try{await rpc('cancel_my_match',{p_match_id:b.dataset.id});versusHub()}catch(e){alert(e.message)}
+  });
+}
+
+function statusLabel(m){
+  if(m.status==='open')return 'Waiting for random opponent';
+  if(m.status==='playing_p1'||m.status==='playing_p2')return 'In progress';
+  if(m.status==='cancelled')return 'Cancelled (refunded)';
+  const w=m.result_summary?.winner;
+  if(w==='tie')return 'Tie (refunded)';
+  return w===m.you_are?'You won!':'Opponent won';
+}
+
+async function submitSbMatch(){
+  rng=Math.random;
+  const m=activeMatch;
+  stage.innerHTML=`<h1>Submitting scores…</h1><p class="muted">Saving your run to the server.</p>`;
+  try{
+    const res=await rpc('submit_match_scores',{p_match_id:m.id,p_scores:m.scores});
+    if(res.status==='open'){
+      stage.innerHTML=`<h1>Run Submitted!</h1>
+        <p class="muted">Your match is now in the Quick Match queue (stake: ${m.stake} tokens). When a random player joins and plays the same seed, your tokens and match history will update automatically.</p>
+        <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:14px 0">
+          ${m.queue.map(id=>`<div style="display:flex;justify-content:space-between;padding:4px 0"><span>${GAME_META[id].name}</span><strong>${fmtScore(id,m.scores[id])}</strong></div>`).join('')}
+        </div>
+        <button onclick="location.hash='versus'">Back to Quick Match</button> <button class="alt" onclick="location.hash=''">All games</button>`;
+      return;
+    }
+    renderSbSummary({
+      stake:res.stake,
+      p1_username:res.p1_username,
+      p2_username:res.p2_username,
+      you_are:'p2',
+      result_summary:res.summary
+    });
+  }catch(e){
+    stage.innerHTML=`<h1>Could not submit</h1><p style="color:#c62828">${esc(e.message)}</p>
+      <button id="retry">Try again</button> <button class="alt" onclick="location.hash='versus'">Back</button>`;
+    $('#retry').onclick=submitSbMatch;
+  }
+}
+
+function renderSbSummary(m){
+  const s=m.result_summary,youP1=m.you_are==='p1';
+  const myPts=youP1?s.pts_p1:s.pts_p2,oppPts=youP1?s.pts_p2:s.pts_p1;
+  const won=s.winner===m.you_are,tie=s.winner==='tie';
+  const title=tie?'Tie match':won?'You win!':'Opponent wins';
+  const note=tie?`Equal game wins — ${m.stake} tokens refunded.`:won?`You won ${m.stake*2} tokens!`:`${esc(youP1?m.p2_username:m.p1_username)} won the ${m.stake*2}-token pot.`;
+  stage.innerHTML=`<div class="center"><h1>${title}</h1><div class="score">${myPts} – ${oppPts}</div><p class="muted">${note}</p></div>
+    <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:14px 0">
+      <div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;font-weight:700;padding-bottom:6px;border-bottom:1px solid var(--line)">
+        <span>Game</span><span>You</span><span>${esc(youP1?m.p2_username:m.p1_username)}</span><span>Result</span>
+      </div>
+      ${s.rows.map(r=>{
+        const mine=youP1?r.p1:r.p2,theirs=youP1?r.p2:r.p1;
+        const rw=r.winner==='tie'?'Tie':r.winner===m.you_are?'Win':'Loss';
+        return `<div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;padding:6px 0;border-bottom:1px solid var(--soft);font-size:14px">
+          <span>${GAME_META[r.id].name}</span><span>${fmtScore(r.id,mine)}</span><span>${fmtScore(r.id,theirs)}</span><strong>${rw}</strong>
+        </div>`;
+      }).join('')}
+    </div>
+    <div class="center"><button onclick="location.hash='versus'">Back to Quick Match</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+}
+
+/* ---------- Admin Panel (password-protected) ---------- */
+let adminPw=sessionStorage.getItem('pgs-admin-pw')||'';
+async function adminScreen(){
+  if(!sbReady()){
+    stage.innerHTML=`<h1>Admin Panel</h1><p class="muted">Add your Supabase keys to <code>game.js</code> first.</p><button class="alt" onclick="location.hash=''">All games</button>`;
+    return;
+  }
+  if(!adminPw){renderAdminLock();return}
+  stage.innerHTML=`<h1>Admin Panel</h1><p class="muted">Loading server data…</p>`;
+  try{
+    const d=await rpc('admin_overview',{p_admin_pw:adminPw},false);
+    renderAdminDash(d);
+  }catch(e){
+    adminPw='';sessionStorage.removeItem('pgs-admin-pw');
+    renderAdminLock(e.message);
+  }
+}
+
+function renderAdminLock(err){
+  stage.innerHTML=`<h1>Admin Panel</h1>
+    <p class="muted">Enter the admin password to view your own token balance, adjust tokens, and monitor all current games.</p>
+    ${err?`<p style="color:#c62828">${esc(err)}</p>`:''}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:14px 0">
+      <input id="ad-pw" type="password" placeholder="Admin password" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;width:240px">
+      <button id="ad-go" style="margin-top:0">Unlock</button>
+      <button class="alt" style="margin-top:0" onclick="location.hash=''">All games</button>
+    </div>`;
+  const go=()=>{adminPw=$('#ad-pw').value;sessionStorage.setItem('pgs-admin-pw',adminPw);adminScreen()};
+  $('#ad-go').onclick=go;
+  $('#ad-pw').onkeydown=e=>{if(e.key==='Enter')go()};
+}
+
+function renderAdminDash(d){
+  stage.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <h1 style="margin:0">Admin Monitor</h1>
+      <div style="display:flex;gap:8px">
+        <button id="ad-ref" class="alt" style="margin-top:0">Refresh</button>
+        <button id="ad-lock" class="alt" style="margin-top:0">Lock</button>
+        <button class="alt" style="margin-top:0" onclick="location.hash=''">All games</button>
+      </div>
+    </div>
+    <div style="border:1px solid var(--line);border-radius:10px;padding:16px;margin:14px 0;background:var(--soft)">
+      ${d.me?`<strong>Your account:</strong> ${esc(d.me.username)} · <strong>${d.me.tokens} tokens</strong> (${d.me.wins}W-${d.me.losses}L-${d.me.ties}T)`:
+        `<span class="muted">Not signed into a player account. <a href="#versus">Sign in</a> to also see your own token amount here.</span>`}
+    </div>
+    <h3 style="margin:16px 0 8px">Adjust player tokens</h3>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:16px">
+      <input id="t-user" type="text" value="${d.me?esc(d.me.username):''}" placeholder="Username" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;width:160px">
+      <input id="t-amt" type="number" value="100" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;width:100px">
+      <button id="t-add" style="margin-top:0">Add</button>
+      <button id="t-set" class="alt" style="margin-top:0">Set exact</button>
+    </div>
+    <h3 style="margin:16px 0 8px">All current & recent games (${d.matches.length})</h3>
+    <div style="display:grid;gap:8px;margin-bottom:18px">
+      ${d.matches.length?d.matches.map(m=>`<div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <strong>[${esc(m.status)}] ${esc(m.p1_username)} vs ${m.p2_username?esc(m.p2_username):'—'}</strong>
+          <span>Stake: ${m.stake} · Seed: ${esc(m.seed)}</span>
+        </div>
+        <div class="muted" style="margin-top:4px">Games: ${m.games.map(g=>GAME_META[g].name).join(', ')}</div>
+        ${m.p1_scores?`<div style="margin-top:4px">P1: ${esc(JSON.stringify(m.p1_scores))}${m.p2_scores?` · P2: ${esc(JSON.stringify(m.p2_scores))}`:''}</div>`:''}
+        ${['playing_p1','open','playing_p2'].includes(m.status)?`<button class="alt ad-can" data-id="${m.id}" style="margin-top:8px;padding:5px 10px">Cancel & refund</button>`:''}
+      </div>`).join(''):`<p class="muted">No games recorded yet.</p>`}
+    </div>
+    <h3 style="margin:16px 0 8px">Players (${d.players.length})</h3>
+    <div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px">
+      ${d.players.map(p=>`<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--soft)">
+        <span>${esc(p.username)} <span class="muted">(${p.wins}W-${p.losses}L-${p.ties}T)</span></span>
+        <strong>${p.tokens} tokens</strong>
+      </div>`).join('')||'<span class="muted">No players yet.</span>'}
+    </div>`;
+  $('#ad-ref').onclick=adminScreen;
+  $('#ad-lock').onclick=()=>{adminPw='';sessionStorage.removeItem('pgs-admin-pw');adminScreen()};
+  const adj=async mode=>{
+    try{
+      await rpc('admin_adjust_tokens',{p_admin_pw:adminPw,p_username:$('#t-user').value,p_amount:+$('#t-amt').value||0,p_mode:mode},false);
+      adminScreen();
+    }catch(e){alert(e.message)}
+  };
+  $('#t-add').onclick=()=>adj('add');
+  $('#t-set').onclick=()=>adj('set');
+  stage.querySelectorAll('.ad-can').forEach(b=>b.onclick=async()=>{
+    try{await rpc('admin_cancel_match',{p_admin_pw:adminPw,p_match_id:b.dataset.id},false);adminScreen()}catch(e){alert(e.message)}
+  });
+}
+
+/* ---------- Challenge a Friend (Link Mode) ---------- */
 function cleanSeed(s){return String(s||'').toUpperCase().replace(/[^A-Z0-9_-]/g,'').slice(0,16)}
 function randomSeed(){
   const chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -105,7 +455,7 @@ function encodeMatch(obj){
 function decodeMatch(raw){
   try{
     let s=String(raw||'').trim();
-    const idx=s.indexOf('#versus=');
+    const idx=s.indexOf('#friend=');
     if(idx>=0)s=s.slice(idx+8);
     s=s.replace(/-/g,'+').replace(/_/g,'/');
     while(s.length%4)s+='=';
@@ -118,45 +468,26 @@ function decodeMatch(raw){
   }catch(e){return null}
 }
 
-function initMenuMatchBox(){
-  const wrap=$('#menu .wrap');
-  if(!wrap||$('#versus-box'))return;
-  const box=document.createElement('div');
-  box.id='versus-box';
-  box.style.cssText='border:1px solid var(--line);border-radius:10px;padding:24px;background:#fff;margin-bottom:16px';
-  box.innerHTML=`<h3 style="margin:0 0 6px;font-size:20px">Head-to-Head Match (Test)</h3>
-    <p class="muted" style="margin:0 0 14px">Play the same seeded games and compare each game's native score cleanly.</p>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      <button id="v-new" style="margin-top:0">Set up a match</button>
-      <input id="v-in" type="text" placeholder="Paste challenge link or code" style="flex:1;min-width:180px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:14px">
-      <button id="v-join" class="alt" style="margin-top:0">Open</button>
-    </div>`;
-  const spacer=wrap.querySelector('.spacer');
-  if(spacer)wrap.insertBefore(box,spacer);else wrap.appendChild(box);
-  $('#v-new').onclick=()=>{location.hash='versus'};
-  $('#v-join').onclick=()=>{
-    const d=decodeMatch($('#v-in').value);
-    if(!d){alert('That does not look like a valid challenge link or code.');return}
-    location.hash='versus='+encodeMatch(d);
-  };
-}
-
-function versusScreen(challenge){
+function friendScreen(challenge){
   if(challenge&&challenge.scores){
     stage.innerHTML=`<h1>Challenge Received</h1>
       <p class="muted">Seed: <strong>${challenge.seed}</strong> · ${challenge.games.length} ${challenge.games.length===1?'game':'games'}: ${challenge.games.map(g=>GAME_META[g].name).join(', ')}</p>
-      <p class="muted">You will play the exact same seeded rounds. Each game uses its own scoring, and winning more games wins the match.</p>
+      <p class="muted">You will play the exact same seeded rounds. Each game keeps its own scoring.</p>
       <button id="v-go">Play challenge</button> <button class="alt" onclick="location.hash=''">All games</button>`;
     $('#v-go').onclick=()=>{
-      activeMatch={seed:challenge.seed,queue:challenge.games.slice(),idx:0,scores:{},opponent:challenge.scores};
+      activeMatch={type:'friend',seed:challenge.seed,queue:challenge.games.slice(),idx:0,scores:{},opponent:challenge.scores};
       runMatchStep();
     };
     return;
   }
   const initSeed=challenge?challenge.seed:randomSeed();
   const initGames=challenge?new Set(challenge.games):new Set(['color','size','memory']);
-  stage.innerHTML=`<h1>Match Setup (Test)</h1>
-    <p class="muted">Pick which games are in the match and a shared seed. Both players get the exact same rounds while keeping each game's own scoring.</p>
+  stage.innerHTML=`<h1>Challenge a Friend</h1>
+    <p class="muted">Pick which games to play and a shared seed, or paste a friend's link/code below.</p>
+    <div style="display:flex;gap:8px;align-items:center;margin:12px 0 18px">
+      <input id="f-in" type="text" placeholder="Paste friend's challenge link or code" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:14px">
+      <button id="f-open" class="alt" style="margin-top:0">Open</button>
+    </div>
     <div style="margin:14px 0">
       <label for="m-seed"><strong>Match seed</strong></label>
       <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
@@ -178,7 +509,12 @@ function versusScreen(challenge){
         </label>`).join('')}
       </div>
     </div>
-    <button id="m-start">Start match</button> <button class="alt" onclick="location.hash=''">All games</button>`;
+    <button id="m-start">Start challenge</button> <button class="alt" onclick="location.hash=''">All games</button>`;
+  $('#f-open').onclick=()=>{
+    const d=decodeMatch($('#f-in').value);
+    if(!d){alert('That does not look like a valid challenge link or code.');return}
+    location.hash='friend='+encodeMatch(d);
+  };
   $('#m-rnd').onclick=()=>{$('#m-seed').value=randomSeed()};
   const setChecks=ids=>stage.querySelectorAll('#m-list input').forEach(c=>{c.checked=ids.includes(c.value)});
   $('#p-all').onclick=()=>setChecks(GAME_IDS);
@@ -188,39 +524,30 @@ function versusScreen(challenge){
     const queue=[...stage.querySelectorAll('#m-list input:checked')].map(c=>c.value);
     if(!queue.length){alert('Pick at least one game.');return}
     const seed=cleanSeed($('#m-seed').value)||randomSeed();
-    activeMatch={seed,queue,idx:0,scores:{},opponent:null};
+    activeMatch={type:'friend',seed,queue,idx:0,scores:{},opponent:null};
     runMatchStep();
   };
 }
 
-function runMatchStep(){
-  const id=activeMatch.queue[activeMatch.idx];
-  rng=makeRng(`${activeMatch.seed}:${id}`);
-  games[id]();
-}
-
-function showMatchDone(){
+function showFriendDone(){
   rng=Math.random;
   const m=activeMatch;
   const myCode=encodeMatch({seed:m.seed,games:m.queue,scores:m.scores});
-  const myLink=`${location.origin}${location.pathname}#versus=${myCode}`;
-  if(m.opponent){
-    renderScorecard(m.queue,m.scores,m.opponent,myCode);
-    return;
-  }
+  const myLink=`${location.origin}${location.pathname}#friend=${myCode}`;
+  if(m.opponent){renderFriendScorecard(m.queue,m.scores,m.opponent,myCode);return}
   stage.innerHTML=`<h1>Your Run Is Done</h1>
-    <p class="muted">Seed: <strong>${m.seed}</strong>. Send the challenge link to Player B (or open it in another tab) so they play the exact same rounds.</p>
+    <p class="muted">Seed: <strong>${m.seed}</strong>. Send the challenge link to a friend so they play the exact same rounds.</p>
     <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0">
       ${m.queue.map(id=>`<div style="display:flex;justify-content:space-between;padding:4px 0"><span>${GAME_META[id].name}</span><strong>${fmtScore(id,m.scores[id])}</strong></div>`).join('')}
     </div>
-    <p style="margin:12px 0 4px"><strong>Challenge link for Player B</strong></p>
+    <p style="margin:12px 0 4px"><strong>Challenge link</strong></p>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:14px">
       <input id="m-link" type="text" readonly value="${myLink}" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:13px">
       <button id="m-copy" type="button" style="margin-top:0">Copy</button>
     </div>
-    <p style="margin:14px 0 4px"><strong>Compare when Player B finishes</strong></p>
+    <p style="margin:14px 0 4px"><strong>Compare when your friend finishes</strong></p>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px">
-      <input id="m-opp" type="text" placeholder="Paste Player B's result code" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:14px">
+      <input id="m-opp" type="text" placeholder="Paste friend's result code" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:14px">
       <button id="m-cmp" type="button" style="margin-top:0">Compare</button>
     </div>
     <button class="alt" onclick="location.hash=''">All games</button>`;
@@ -230,40 +557,35 @@ function showMatchDone(){
   };
   $('#m-cmp').onclick=()=>{
     const opp=decodeMatch($('#m-opp').value);
-    if(!opp||!opp.scores||opp.seed!==m.seed||opp.games.join(',')!==m.queue.join(',')){
-      alert('Result code does not match this seed and game list.');return;
-    }
-    renderScorecard(m.queue,m.scores,opp.scores,null);
+    if(!opp||!opp.scores||opp.seed!==m.seed||opp.games.join(',')!==m.queue.join(',')){alert('Result code does not match this seed and game list.');return}
+    renderFriendScorecard(m.queue,m.scores,opp.scores,null);
   };
 }
 
-function renderScorecard(queue,myScores,oppScores,myCode){
+function renderFriendScorecard(queue,myScores,oppScores,myCode){
   const res=scoreMatch(queue,myScores,oppScores);
   const title=res.winner==='a'?'You win!':res.winner==='b'?'Opponent wins':'Tie match';
-  const sub=res.winner==='tie'?'Equal game wins — stakes would be refunded.':`Final match score: ${res.ptsA} – ${res.ptsB} in games won.`;
-  stage.innerHTML=`<div class="center"><h1>${title}</h1><div class="score">${res.ptsA} – ${res.ptsB}</div><p class="muted">${sub}</p></div>
+  stage.innerHTML=`<div class="center"><h1>${title}</h1><div class="score">${res.ptsA} – ${res.ptsB}</div></div>
     <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:14px 0">
       <div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;font-weight:700;padding-bottom:6px;border-bottom:1px solid var(--line)">
         <span>Game</span><span>You</span><span>Them</span><span>Result</span>
       </div>
       ${res.rows.map(r=>`<div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;padding:6px 0;border-bottom:1px solid var(--soft);font-size:14px">
-        <span>${GAME_META[r.id].name}</span>
-        <span>${fmtScore(r.id,r.a)}</span>
-        <span>${fmtScore(r.id,r.b)}</span>
+        <span>${GAME_META[r.id].name}</span><span>${fmtScore(r.id,r.a)}</span><span>${fmtScore(r.id,r.b)}</span>
         <strong>${r.w==='a'?'Win':r.w==='b'?'Loss':'Tie'}</strong>
       </div>`).join('')}
     </div>
-    ${myCode?`<p style="margin:12px 0 4px"><strong>Your result code (send back to Player A)</strong></p>
+    ${myCode?`<p style="margin:12px 0 4px"><strong>Your result code (send back)</strong></p>
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px">
         <input id="b-code" type="text" readonly value="${myCode}" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:13px">
         <button id="b-copy" type="button" style="margin-top:0">Copy</button>
       </div>`:''}
-    <div class="center"><button id="m-again">New match</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+    <div class="center"><button id="m-again">New challenge</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
   if(myCode)$('#b-copy').onclick=async()=>{
     const inp=$('#b-code');inp.select();
     try{await navigator.clipboard.writeText(inp.value);$('#b-copy').textContent='Copied'}catch(e){}
   };
-  $('#m-again').onclick=()=>{activeMatch=null;location.hash='versus'};
+  $('#m-again').onclick=()=>{activeMatch=null;location.hash='friend'};
 }
 
 /* ---------- Color Match ---------- */
