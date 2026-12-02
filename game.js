@@ -56,6 +56,7 @@ function scoreMatch(gameIds,scoresA,scoresB){
 }
 
 function finishGame(id,score,renderSoloEnd){
+  if(lockKey){document.removeEventListener('keydown',lockKey);lockKey=null}
   if(!activeMatch){renderSoloEnd();return}
   activeMatch.scores[id]=score;
   activeMatch.idx++;
@@ -89,7 +90,7 @@ function route(){
 }
 addEventListener('hashchange',route);
 
-/* ---------- Match Test UI (in-memory / link prototype before Supabase) ---------- */
+/* ---------- Match Test UI (link prototype before Supabase) ---------- */
 function cleanSeed(s){return String(s||'').toUpperCase().replace(/[^A-Z0-9_-]/g,'').slice(0,16)}
 function randomSeed(){
   const chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -118,19 +119,20 @@ function decodeMatch(raw){
 }
 
 function initMenuMatchBox(){
-  const menu=$('#menu');
-  if(!menu||$('#versus-box'))return;
+  const wrap=$('#menu .wrap');
+  if(!wrap||$('#versus-box'))return;
   const box=document.createElement('div');
   box.id='versus-box';
-  box.style.cssText='border:1px solid #ddd;border-radius:10px;padding:16px;margin-top:20px;background:#fafafa';
-  box.innerHTML=`<h2 style="margin:0 0 6px;font-size:18px">Head-to-Head Match (Test)</h2>
-    <p class="muted" style="margin:0 0 12px">Play the same seeded games and compare each game's native score cleanly.</p>
+  box.style.cssText='border:1px solid var(--line);border-radius:10px;padding:24px;background:#fff;margin-bottom:16px';
+  box.innerHTML=`<h3 style="margin:0 0 6px;font-size:20px">Head-to-Head Match (Test)</h3>
+    <p class="muted" style="margin:0 0 14px">Play the same seeded games and compare each game's native score cleanly.</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      <button id="v-new">Set up a match</button>
-      <input id="v-in" type="text" placeholder="Paste challenge link or code" style="flex:1;min-width:180px;padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:14px">
-      <button id="v-join" class="alt">Open</button>
+      <button id="v-new" style="margin-top:0">Set up a match</button>
+      <input id="v-in" type="text" placeholder="Paste challenge link or code" style="flex:1;min-width:180px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:14px">
+      <button id="v-join" class="alt" style="margin-top:0">Open</button>
     </div>`;
-  menu.appendChild(box);
+  const spacer=wrap.querySelector('.spacer');
+  if(spacer)wrap.insertBefore(box,spacer);else wrap.appendChild(box);
   $('#v-new').onclick=()=>{location.hash='versus'};
   $('#v-join').onclick=()=>{
     const d=decodeMatch($('#v-in').value);
@@ -156,21 +158,21 @@ function versusScreen(challenge){
   stage.innerHTML=`<h1>Match Setup (Test)</h1>
     <p class="muted">Pick which games are in the match and a shared seed. Both players get the exact same rounds while keeping each game's own scoring.</p>
     <div style="margin:14px 0">
-      <label for="m-seed"><strong>Match seed</strong></label><br>
-      <div style="display:flex;gap:8px;margin-top:6px">
-        <input id="m-seed" type="text" value="${initSeed}" maxlength="16" style="padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:15px;width:150px">
-        <button id="m-rnd" class="alt" type="button">New seed</button>
+      <label for="m-seed"><strong>Match seed</strong></label>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
+        <input id="m-seed" type="text" value="${initSeed}" maxlength="16" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:15px;width:150px">
+        <button id="m-rnd" class="alt" type="button" style="margin-top:0">New seed</button>
       </div>
     </div>
     <div style="margin:14px 0">
       <strong>Games</strong>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 10px">
-        <button id="p-all" class="alt" type="button">All 7</button>
-        <button id="p-3" class="alt" type="button">Random 3</button>
-        <button id="p-1" class="alt" type="button">Random 1</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 10px">
+        <button id="p-all" class="alt" type="button" style="margin-top:0">All 7</button>
+        <button id="p-3" class="alt" type="button" style="margin-top:0">Random 3</button>
+        <button id="p-1" class="alt" type="button" style="margin-top:0">Random 1</button>
       </div>
       <div id="m-list" style="display:grid;gap:6px">
-        ${GAME_IDS.map(id=>`<label style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border:1px solid #e5e5e5;border-radius:6px;cursor:pointer">
+        ${GAME_IDS.map(id=>`<label style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer">
           <span><input type="checkbox" value="${id}" ${initGames.has(id)?'checked':''}> ${GAME_META[id].name}</span>
           <span class="muted" style="font-size:13px">${GAME_META[id].higherIsBetter?'higher':'lower'} ${GAME_META[id].unit}</span>
         </label>`).join('')}
@@ -208,18 +210,18 @@ function showMatchDone(){
   }
   stage.innerHTML=`<h1>Your Run Is Done</h1>
     <p class="muted">Seed: <strong>${m.seed}</strong>. Send the challenge link to Player B (or open it in another tab) so they play the exact same rounds.</p>
-    <div style="border:1px solid #e5e5e5;border-radius:8px;padding:12px;margin:12px 0">
+    <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0">
       ${m.queue.map(id=>`<div style="display:flex;justify-content:space-between;padding:4px 0"><span>${GAME_META[id].name}</span><strong>${fmtScore(id,m.scores[id])}</strong></div>`).join('')}
     </div>
     <p style="margin:12px 0 4px"><strong>Challenge link for Player B</strong></p>
-    <div style="display:flex;gap:8px;margin-bottom:14px">
-      <input id="m-link" type="text" readonly value="${myLink}" style="flex:1;padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:13px">
-      <button id="m-copy" type="button">Copy</button>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:14px">
+      <input id="m-link" type="text" readonly value="${myLink}" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:13px">
+      <button id="m-copy" type="button" style="margin-top:0">Copy</button>
     </div>
     <p style="margin:14px 0 4px"><strong>Compare when Player B finishes</strong></p>
-    <div style="display:flex;gap:8px;margin-bottom:16px">
-      <input id="m-opp" type="text" placeholder="Paste Player B's result code" style="flex:1;padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:14px">
-      <button id="m-cmp" type="button">Compare</button>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px">
+      <input id="m-opp" type="text" placeholder="Paste Player B's result code" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:14px">
+      <button id="m-cmp" type="button" style="margin-top:0">Compare</button>
     </div>
     <button class="alt" onclick="location.hash=''">All games</button>`;
   $('#m-copy').onclick=async()=>{
@@ -240,11 +242,11 @@ function renderScorecard(queue,myScores,oppScores,myCode){
   const title=res.winner==='a'?'You win!':res.winner==='b'?'Opponent wins':'Tie match';
   const sub=res.winner==='tie'?'Equal game wins — stakes would be refunded.':`Final match score: ${res.ptsA} – ${res.ptsB} in games won.`;
   stage.innerHTML=`<div class="center"><h1>${title}</h1><div class="score">${res.ptsA} – ${res.ptsB}</div><p class="muted">${sub}</p></div>
-    <div style="border:1px solid #e5e5e5;border-radius:8px;padding:12px;margin:14px 0">
-      <div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;font-weight:700;padding-bottom:6px;border-bottom:1px solid #eee">
+    <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin:14px 0">
+      <div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;font-weight:700;padding-bottom:6px;border-bottom:1px solid var(--line)">
         <span>Game</span><span>You</span><span>Them</span><span>Result</span>
       </div>
-      ${res.rows.map(r=>`<div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;padding:6px 0;border-bottom:1px solid #f4f4f4;font-size:14px">
+      ${res.rows.map(r=>`<div style="display:grid;grid-template-columns:1.3fr 1fr 1fr .8fr;gap:8px;padding:6px 0;border-bottom:1px solid var(--soft);font-size:14px">
         <span>${GAME_META[r.id].name}</span>
         <span>${fmtScore(r.id,r.a)}</span>
         <span>${fmtScore(r.id,r.b)}</span>
@@ -252,9 +254,9 @@ function renderScorecard(queue,myScores,oppScores,myCode){
       </div>`).join('')}
     </div>
     ${myCode?`<p style="margin:12px 0 4px"><strong>Your result code (send back to Player A)</strong></p>
-      <div style="display:flex;gap:8px;margin-bottom:16px">
-        <input id="b-code" type="text" readonly value="${myCode}" style="flex:1;padding:8px 10px;border:1px solid #ccc;border-radius:6px;font-size:13px">
-        <button id="b-copy" type="button">Copy</button>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px">
+        <input id="b-code" type="text" readonly value="${myCode}" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:13px">
+        <button id="b-copy" type="button" style="margin-top:0">Copy</button>
       </div>`:''}
     <div class="center"><button id="m-again">New match</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
   if(myCode)$('#b-copy').onclick=async()=>{
