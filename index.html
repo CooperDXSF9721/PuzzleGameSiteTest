@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Puzzle Game Site</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="logo" href="#"><img src="logo.svg" alt="Emerldzz, the ultimate puzzle site. Home." width="700" height="680"></a>
+
+<main id="menu">
+  <div class="wrap">
+    <section class="hero">
+      <h1>Simple puzzle games.</h1>
+      <p>Quick rounds, no sign-up, nothing to install. Pick a game and see how close you can get.</p>
+    </section>
+    <h2>All games</h2>
+    <div class="games">
+      <a class="card" href="#color"><div class="ic">🎨</div><h3>Color Match</h3><p>A color shows for 3 seconds. Recreate it from memory. The closer you get, the higher your score.</p></a>
+      <a class="card" href="#size"><div class="ic">📏</div><h3>Size Match</h3><p>Two things, one fixed. Resize the other until the scale matches real life.</p></a>
+      <a class="card" href="#memory"><div class="ic">🧠</div><h3>Pattern Memory</h3><p>A grid flashes lit squares. Tap them from memory. The grid grows as you go.</p></a>
+      <a class="card" href="#count"><div class="ic">👁️</div><h3>Quick Count</h3><p>Squares flash for a split second. Count how many you saw.</p></a>
+      <a class="card" href="#sequence"><div class="ic">🟢</div><h3>Sequence Memory</h3><p>Four colored pads light up in order. Repeat the pattern. It gets one step longer every round.</p></a>
+      <a class="card" href="#match"><div class="ic">🃏</div><h3>Memory Match</h3><p>Flip cards two at a time to find the matching pairs. Every level adds more cards.</p></a>
+      <a class="card" href="#lock"><div class="ic">🔓</div><h3>Lock Pick</h3><p>A dot spins around a ring. Tap when it hits the bar. It speeds up and the bar shrinks.</p></a>
+      <div class="card soon"><div class="ic">➕</div><h3>More coming soon</h3><p>New games will show up here.</p></div>
+    </div>
+    <div class="spacer"></div>
+  </div>
+</main>
+
+<main id="game" hidden>
+  <div class="wrap">
+    <a class="back" href="#">← All games</a>
+    <div class="panel" id="stage"></div>
+  </div>
+</main>
+
+<footer><div class="wrap">Puzzle Game Site · more games on the way</div></footer>
+
+<script src="game.js"></script>
+</body>
+</html>
