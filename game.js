@@ -36,6 +36,15 @@ const GAME_META={
 };
 const GAME_IDS=Object.keys(GAME_META);
 let activeMatch=null;
+let dropKey=null, livePoll=null, liveClock=null;
+
+function clearAllTimers(){
+  clearInterval(timer);
+  clearInterval(livePoll); livePoll=null;
+  clearInterval(liveClock); liveClock=null;
+  if(lockKey){document.removeEventListener('keydown',lockKey);lockKey=null}
+  if(dropKey){document.removeEventListener('keydown',dropKey);dropKey=null}
+}
 
 function best(key,val){try{const k='pgs-'+key;const b=Math.max(+localStorage.getItem(k)||0,val);localStorage.setItem(k,b);return b}catch(e){return val}}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -111,14 +120,19 @@ function finishGame(id,score,renderSoloEnd){
 }
 
 /* ---------- Router ---------- */
-const games={color:colorGame,size:sizeGame,memory:memoryGame,count:countGame,sequence:sequenceGame,match:matchGame,lock:lockGame};
+const games={color:colorGame,size:sizeGame,memory:memoryGame,count:countGame,sequence:sequenceGame,match:matchGame,lock:lockGame,drop:dropGame};
 function route(){
-  clearInterval(timer);
+  clearAllTimers();
   const h=location.hash.slice(1);
   if(h==='versus'){
     $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
     activeMatch=null; rng=Math.random;
     versusHub(); return;
+  }
+  if(h==='live-drop'){
+    $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
+    activeMatch=null; rng=Math.random;
+    liveDropHub(); return;
   }
   if(h==='admin'){
     $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
@@ -146,15 +160,17 @@ function initMenuMatchBox(){
   box.id='versus-box';
   box.style.cssText='border:1px solid var(--line);border-radius:10px;padding:24px;background:#fff;margin-bottom:16px';
   box.innerHTML=`<h3 style="margin:0 0 6px;font-size:20px">Multiplayer Matches</h3>
-    <p class="muted" style="margin:0 0 14px">Play random opponents for tokens, challenge a friend by link, or open the admin monitor.</p>
+    <p class="muted" style="margin:0 0 14px">Play random opponents for tokens, jump into Live Tower Drop, challenge a friend by link, or open Admin.</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
       <button id="v-qm" style="margin-top:0">Quick Match</button>
+      <button id="v-ld" style="margin-top:0">Live Tower Drop</button>
       <button id="v-fr" class="alt" style="margin-top:0">Challenge a friend</button>
       <button id="v-ad" class="alt" style="margin-top:0">Admin</button>
     </div>`;
   const spacer=wrap.querySelector('.spacer');
   if(spacer)wrap.insertBefore(box,spacer);else wrap.appendChild(box);
   $('#v-qm').onclick=()=>{location.hash='versus'};
+  $('#v-ld').onclick=()=>{location.hash='live-drop'};
   $('#v-fr').onclick=()=>{location.hash='friend'};
   $('#v-ad').onclick=()=>{location.hash='admin'};
 }
@@ -169,12 +185,12 @@ function runMatchStep(){
 async function versusHub(){
   if(!sbReady()){
     stage.innerHTML=`<h1>Quick Match</h1>
-      <p class="muted">Paste your Supabase <strong>Project URL</strong> and <strong>anon key</strong> into <code>SB_URL</code> and <code>SB_KEY</code> at the top of <code>game.js</code> to enable random matchmaking and tokens.</p>
+      <p class="muted">Paste your Supabase <strong>Project URL</strong> and <strong>anon key</strong> into <code>SB_URL</code> and <code>SB_KEY</code> at the top of <code>game.js</code>.</p>
       <button onclick="location.hash='friend'">Use friend link mode instead</button> <button class="alt" onclick="location.hash=''">All games</button>`;
     return;
   }
   const s=getSess();
-  if(!s){renderAuth();return}
+  if(!s){renderAuth('versus');return}
   stage.innerHTML=`<h1>Quick Match</h1><p class="muted">Loading your account…</p>`;
   try{
     const me=await rpc('get_me');
@@ -182,13 +198,13 @@ async function versusHub(){
     renderQuickMatch(me,hist);
   }catch(e){
     setSess(null);
-    renderAuth(e.message);
+    renderAuth('versus',e.message);
   }
 }
 
-function renderAuth(errMsg){
-  stage.innerHTML=`<h1>Sign in for Quick Match</h1>
-    <p class="muted">Solo games never need an account. Sign in with a username and password to match with random players and use tokens (new accounts start with 500 tokens).</p>
+function renderAuth(destHash,errMsg){
+  stage.innerHTML=`<h1>Sign in</h1>
+    <p class="muted">Solo games never need an account. Sign in with a username and password to play online matches and use tokens (new accounts start with 500 tokens).</p>
     ${errMsg?`<p style="color:#c62828">${esc(errMsg)}</p>`:''}
     <div style="display:grid;gap:10px;max-width:320px;margin:16px 0">
       <input id="a-u" type="text" placeholder="Username (letters, numbers, _)" autocomplete="username" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
@@ -208,7 +224,7 @@ function renderAuth(errMsg){
     try{
       if(isUp)await sbAuth('signup',{email:userEmail(u),password:p,data:{username:u}});
       else await sbAuth('token?grant_type=password',{email:userEmail(u),password:p});
-      versusHub();
+      if(destHash==='live-drop')liveDropHub();else versusHub();
     }catch(e){$('#a-err').textContent=e.message}
   };
   $('#a-in').onclick=()=>go(false);
@@ -250,6 +266,7 @@ function renderQuickMatch(me,hist){
       </div>`}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px">
       <button id="qm-ref" class="alt" style="margin-top:0">Refresh</button>
+      <button class="alt" style="margin-top:0" onclick="location.hash='live-drop'">Live Tower Drop</button>
       <button id="qm-ad" class="alt" style="margin-top:0">Admin panel</button>
       <button id="qm-out" class="alt" style="margin-top:0">Sign out</button>
     </div>
@@ -339,11 +356,8 @@ async function submitSbMatch(){
       return;
     }
     renderSbSummary({
-      stake:res.stake,
-      p1_username:res.p1_username,
-      p2_username:res.p2_username,
-      you_are:'p2',
-      result_summary:res.summary
+      stake:res.stake,p1_username:res.p1_username,p2_username:res.p2_username,
+      you_are:'p2',result_summary:res.summary
     });
   }catch(e){
     stage.innerHTML=`<h1>Could not submit</h1><p style="color:#c62828">${esc(e.message)}</p>
@@ -407,6 +421,7 @@ function renderAdminLock(err){
 }
 
 function renderAdminDash(d){
+  const live=d.live_matches||[];
   stage.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
       <h1 style="margin:0">Admin Monitor</h1>
       <div style="display:flex;gap:8px">
@@ -426,7 +441,18 @@ function renderAdminDash(d){
       <button id="t-add" style="margin-top:0">Add</button>
       <button id="t-set" class="alt" style="margin-top:0">Set exact</button>
     </div>
-    <h3 style="margin:16px 0 8px">All current & recent games (${d.matches.length})</h3>
+    <h3 style="margin:16px 0 8px">Live Tower Drop games (${live.length})</h3>
+    <div style="display:grid;gap:8px;margin-bottom:18px">
+      ${live.length?live.map(m=>`<div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <strong>[${esc(m.status)}] ${esc(m.p1_username)} vs ${m.p2_username?esc(m.p2_username):'—'}</strong>
+          <span>Stake: ${m.stake} · Turn #${m.turn_num} (${esc(m.turn_role)})</span>
+        </div>
+        ${m.winner_reason?`<div class="muted" style="margin-top:4px">Ended: ${esc(m.winner_reason)}</div>`:''}
+        ${['waiting','active'].includes(m.status)?`<button class="alt ad-lcan" data-id="${m.id}" style="margin-top:8px;padding:5px 10px">Cancel & refund</button>`:''}
+      </div>`).join(''):`<p class="muted">No live Tower Drop games yet.</p>`}
+    </div>
+    <h3 style="margin:16px 0 8px">Quick Match games (${d.matches.length})</h3>
     <div style="display:grid;gap:8px;margin-bottom:18px">
       ${d.matches.length?d.matches.map(m=>`<div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px">
         <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
@@ -436,7 +462,7 @@ function renderAdminDash(d){
         <div class="muted" style="margin-top:4px">Games: ${m.games.map(g=>GAME_META[g].name).join(', ')}</div>
         ${m.p1_scores?`<div style="margin-top:4px">P1: ${esc(JSON.stringify(m.p1_scores))}${m.p2_scores?` · P2: ${esc(JSON.stringify(m.p2_scores))}`:''}</div>`:''}
         ${['playing_p1','open','playing_p2'].includes(m.status)?`<button class="alt ad-can" data-id="${m.id}" style="margin-top:8px;padding:5px 10px">Cancel & refund</button>`:''}
-      </div>`).join(''):`<p class="muted">No games recorded yet.</p>`}
+      </div>`).join(''):`<p class="muted">No Quick Match games yet.</p>`}
     </div>
     <h3 style="margin:16px 0 8px">Players (${d.players.length})</h3>
     <div style="border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px">
@@ -457,6 +483,9 @@ function renderAdminDash(d){
   $('#t-set').onclick=()=>adj('set');
   stage.querySelectorAll('.ad-can').forEach(b=>b.onclick=async()=>{
     try{await rpc('admin_cancel_match',{p_admin_pw:adminPw,p_match_id:b.dataset.id},false);adminScreen()}catch(e){alert(e.message)}
+  });
+  stage.querySelectorAll('.ad-lcan').forEach(b=>b.onclick=async()=>{
+    try{await rpc('admin_cancel_live_match',{p_admin_pw:adminPw,p_match_id:b.dataset.id},false);adminScreen()}catch(e){alert(e.message)}
   });
 }
 
@@ -737,7 +766,6 @@ function sizeGame(){
     if(r>1){T=rnd(.6,1)*cap;F=T/r}else{F=rnd(.6,1)*cap;T=F*r}
     guess(a,b,r,F,T);
   }
-  /* an item box of px by px, with a bracket along the measured side */
   const box=(t,px,id)=>{
     const v=t[3]==='height',g=`<div class="glyph" ${id?`id="${id}"`:''} style="width:${px}px;height:${px}px;font-size:${px*.8}px">${t[1]}</div>`;
     return v?`<div class="row">${g}<div class="dimv" style="height:${px}px"></div></div>`
@@ -781,7 +809,7 @@ function sizeGame(){
 
 /* ---------- Pattern Memory ---------- */
 function memoryGame(){
-  const PER=3,MAXSTRIKES=3; /* patterns per grid size, strikes allowed */
+  const PER=3,MAXSTRIKES=3;
   let size=2,done=0,score=0,strikes=0,lit,k;
   stage.innerHTML=`<h1>Pattern Memory</h1>
     <p class="muted">A grid flashes some lit squares. Once it goes blank, tap the squares that were lit and submit. Solve ${PER} patterns to move up a grid size, starting at 2×2. Each correct pattern scores one point per lit square. ${MAXSTRIKES} wrong answers ends the game.</p>
@@ -836,8 +864,8 @@ function memoryGame(){
 
 /* ---------- Quick Count ---------- */
 function countGame(){
-  const MAXSTRIKES=3,PER=3,MAXSIZE=5; /* strikes allowed, flashes per grid size, last grid size */
-  const flashMs=()=>300+30*(size-2);   /* flash time in ms: 300 on 2x2, a bit longer on bigger grids */
+  const MAXSTRIKES=3,PER=3,MAXSIZE=5;
+  const flashMs=()=>300+30*(size-2);
   let size=2,done=0,round=1,score=0,strikes=0,k=0,last=0,lit=new Set(),finished=false;
   stage.innerHTML=`<h1>Quick Count</h1>
     <p class="muted">Squares light up on a grid for a split second. Count how many were lit and type the number. Every flash has a random number of squares, from 1 up to one less than the whole grid. After ${PER} flashes the grid grows by one size, starting at 2×2 and ending at ${MAXSIZE}×${MAXSIZE}. A correct answer scores the number of lit squares. ${MAXSTRIKES} wrong answers ends the game.</p>
@@ -848,7 +876,7 @@ function countGame(){
     Array.from({length:size*size},(_,i)=>`<button class="cell ${cls(i)}" disabled aria-label="Square ${i+1}"></button>`).join('')}</div>`;
   function ready(){
     const total=size*size;
-    do{k=1+Math.floor(rng()*(total-1))}while(k===last);  /* never the same count twice in a row */
+    do{k=1+Math.floor(rng()*(total-1))}while(k===last);
     last=k;
     lit=new Set();
     while(lit.size<k)lit.add(Math.floor(rng()*total));
@@ -880,8 +908,7 @@ function countGame(){
     round++;done++;
     if(done>=PER){done=0;if(size<MAXSIZE){size++;msg+=` Next up: ${size}×${size}.`}else{finished=true;msg+=` You cleared the ${MAXSIZE}×${MAXSIZE} grid!`}}
     const over=strikes>=MAXSTRIKES||finished;
-    const prev=shown;
-    stage.innerHTML=`<p class="center big">${ok?'✓':'✗'}</p><p class="center">${msg}</p>`+prev+
+    stage.innerHTML=`<p class="center big">${ok?'✓':'✗'}</p><p class="center">${msg}</p>`+shown+
       `<div class="center"><button id="nx">${over?'See final score':'Next flash'}</button></div>`;
     $('#nx').onclick=over?end:ready;
   }
@@ -956,12 +983,10 @@ function sequenceGame(){
 
 /* ---------- Memory Match ---------- */
 function matchGame(){
-  /* [columns, rows] for each level. Add or remove levels here. Cards must be an even number. */
   const LEVELS=[[2,2],[3,2],[4,2],[4,3],[4,4],[5,4],[6,4],[6,5]];
   const POOL=["🍎","🍌","🍇","🍉","🍓","🍒","🥝","🍕","🚗","🚀","⚽","🎸","🐶","🐱","🐸","🐼","🦊","🌵","🌻","⭐"];
   const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
   let lv=0,totalMoves=0,totalTarget=0;
-  /* Target moves for a level: 2 per pair. A player with a very good memory averages about 1.6 per pair, so this gives 25% breathing room. */
   const target=pairs=>pairs*2;
   const bestLow=v=>{try{const k='pgs-match-moves',b=Math.min(+localStorage.getItem(k)||Infinity,v);localStorage.setItem(k,b);return b}catch(e){return v}};
   stage.innerHTML=`<h1>Memory Match</h1>
@@ -1029,8 +1054,8 @@ function lockGame(){
       <canvas id="lk" class="lock" width="640" height="640" aria-label="Lock Pick game. Tap when the dot is on the bar."></canvas>`;
     const cv=$('#lk'),ctx=cv.getContext('2d');ctx.scale(2,2);
     const C=160,R=110,TAU=Math.PI*2;
-    const START_SPEED=2.0,SPEED_UP=.12,MAX_SPEED=6;   /* radians per second, added per hit, cap */
-    const START_HALF=.32,SHRINK=.01,MIN_HALF=.06;      /* half-width of the bar in radians */
+    const START_SPEED=2.0,SPEED_UP=.12,MAX_SPEED=6;
+    const START_HALF=.32,SHRINK=.01,MIN_HALF=.06;
     let th=-Math.PI/2,dir=1,speed=START_SPEED,hw=START_HALF,score=0,phi=0,state='ready',dead=false,last=0;
     const norm=a=>{a%=TAU;return a<0?a+TAU:a};
     const diff=(a,b)=>{const d=norm(a-b);return d>Math.PI?TAU-d:d};
@@ -1081,6 +1106,492 @@ function lockGame(){
       });
     }
   }
+}
+
+/* ---------- Tower Drop (Physics + Solo + Live 1v1) ---------- */
+const DROP_W=420, DROP_H=520, DROP_U=22, PLAT_X=210, PLAT_Y=470, PLAT_W=180, PLAT_H=18;
+const TETRO={
+  I:{cells:[[0,0],[1,0],[2,0],[3,0]],color:'#0ea5e9'},
+  O:{cells:[[0,0],[1,0],[0,1],[1,1]],color:'#eab308'},
+  T:{cells:[[0,0],[1,0],[2,0],[1,1]],color:'#9333ea'},
+  L:{cells:[[0,0],[1,0],[2,0],[2,1]],color:'#f97316'},
+  J:{cells:[[0,0],[1,0],[2,0],[0,1]],color:'#2563eb'},
+  S:{cells:[[1,0],[2,0],[0,1],[1,1]],color:'#16a34a'},
+  Z:{cells:[[0,0],[1,0],[1,1],[2,1]],color:'#dc2626'}
+};
+const TETRO_KEYS=Object.keys(TETRO);
+
+let matterPromise=null;
+function loadMatter(){
+  if(window.Matter)return Promise.resolve(window.Matter);
+  if(!matterPromise){
+    matterPromise=new Promise((res,rej)=>{
+      const s=document.createElement('script');
+      s.src='https://cdn.jsdelivr.net/npm/matter-js@0.20.0/build/matter.min.js';
+      s.onload=()=>window.Matter?res(window.Matter):rej(new Error('Physics library failed to load.'));
+      s.onerror=()=>rej(new Error('Could not load physics library.'));
+      document.head.appendChild(s);
+    });
+  }
+  return matterPromise;
+}
+
+function makeDropWorld(Matter,savedBodies){
+  const engine=Matter.Engine.create({positionIterations:10,velocityIterations:8});
+  engine.gravity.y=1.1;
+  const plat=Matter.Bodies.rectangle(PLAT_X,PLAT_Y,PLAT_W,PLAT_H,{
+    isStatic:true,friction:0.95,frictionStatic:1.0,restitution:0.02
+  });
+  Matter.World.add(engine.world,plat);
+  const pieces=[];
+  (savedBodies||[]).forEach(b=>{
+    const body=makePieceBody(Matter,b.k,b.x,b.y,b.a);
+    pieces.push(body);
+    Matter.World.add(engine.world,body);
+  });
+  return{engine,plat,pieces};
+}
+
+function makePieceBody(Matter,kind,x,y,angle){
+  const shape=TETRO[kind]||TETRO.T;
+  const cx=shape.cells.reduce((s,c)=>s+c[0],0)/shape.cells.length;
+  const cy=shape.cells.reduce((s,c)=>s+c[1],0)/shape.cells.length;
+  const parts=shape.cells.map(([gx,gy])=>
+    Matter.Bodies.rectangle(x+(gx-cx)*DROP_U,y+(gy-cy)*DROP_U,DROP_U,DROP_U)
+  );
+  const body=Matter.Body.create({
+    parts,friction:0.85,frictionStatic:1.0,frictionAir:0.015,restitution:0.03,density:0.0025,slop:0.02
+  });
+  Matter.Body.setPosition(body,{x,y});
+  Matter.Body.setAngle(body,angle||0);
+  body.metaKind=kind;
+  return body;
+}
+
+function getDropMetrics(pieces){
+  let minY=PLAT_Y-PLAT_H/2;
+  pieces.forEach(b=>{if(b.bounds.min.y<minY)minY=b.bounds.min.y});
+  const spawnY=Math.min(110,minY-120);
+  const targetCamY=Math.min(0,minY-220);
+  return{minY,spawnY,targetCamY};
+}
+
+function hasFallen(pieces){
+  return pieces.some(b=>b.position.y>505||b.position.x<-30||b.position.x>DROP_W+30);
+}
+
+function serializePieces(pieces){
+  return pieces.map(b=>({k:b.metaKind,x:+b.position.x.toFixed(2),y:+b.position.y.toFixed(2),a:+b.angle.toFixed(4)}));
+}
+
+function drawDropCanvas(ctx,pieces,camY,aim){
+  ctx.clearRect(0,0,DROP_W,DROP_H);
+  ctx.save();
+  ctx.translate(0,-camY);
+
+  // Subtle drop-off danger line below platform
+  ctx.strokeStyle='#e5e5e5';ctx.lineWidth=1;ctx.setLineDash([5,5]);
+  ctx.beginPath();ctx.moveTo(0,505);ctx.lineTo(DROP_W,505);ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Platform
+  ctx.fillStyle='#1a1a1a';
+  ctx.fillRect(PLAT_X-PLAT_W/2,PLAT_Y-PLAT_H/2,PLAT_W,PLAT_H);
+
+  // Aiming piece + guide line
+  if(aim){
+    const shape=TETRO[aim.kind];
+    const cx=shape.cells.reduce((s,c)=>s+c[0],0)/shape.cells.length;
+    const cy=shape.cells.reduce((s,c)=>s+c[1],0)/shape.cells.length;
+    ctx.strokeStyle='#d4d4d4';ctx.lineWidth=1;ctx.setLineDash([4,4]);
+    ctx.beginPath();ctx.moveTo(aim.x,aim.y);ctx.lineTo(aim.x,PLAT_Y-PLAT_H/2);ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.save();
+    ctx.translate(aim.x,aim.y);
+    ctx.rotate(aim.rot*Math.PI/2);
+    shape.cells.forEach(([gx,gy])=>{
+      const px=(gx-cx)*DROP_U-DROP_U/2, py=(gy-cy)*DROP_U-DROP_U/2;
+      ctx.fillStyle=shape.color;ctx.fillRect(px,py,DROP_U,DROP_U);
+      ctx.strokeStyle='#1a1a1a';ctx.lineWidth=1.5;ctx.strokeRect(px,py,DROP_U,DROP_U);
+    });
+    ctx.restore();
+  }
+
+  // Stacked pieces
+  pieces.forEach(b=>{
+    const color=(TETRO[b.metaKind]||TETRO.T).color;
+    b.parts.slice(1).forEach(part=>{
+      const v=part.vertices;
+      ctx.beginPath();ctx.moveTo(v[0].x,v[0].y);
+      for(let i=1;i<v.length;i++)ctx.lineTo(v[i].x,v[i].y);
+      ctx.closePath();
+      ctx.fillStyle=color;ctx.fill();
+      ctx.strokeStyle='#1a1a1a';ctx.lineWidth=1.5;ctx.stroke();
+    });
+  });
+
+  ctx.restore();
+}
+
+function bindDropControls(cv,getAim,onDrop){
+  const moveBy=dx=>{const a=getAim();if(a)a.x=Math.max(60,Math.min(DROP_W-60,a.x+dx))};
+  const rot=()=>{const a=getAim();if(a)a.rot=(a.rot+1)%4};
+  let drag=false;
+  const setFromPtr=e=>{
+    const a=getAim();if(!a)return;
+    const r=cv.getBoundingClientRect();
+    a.x=Math.max(60,Math.min(DROP_W-60,(e.clientX-r.left)*(DROP_W/r.width)));
+  };
+  cv.onpointerdown=e=>{if(!getAim())return;drag=true;cv.setPointerCapture(e.pointerId);setFromPtr(e)};
+  cv.onpointermove=e=>{if(drag)setFromPtr(e)};
+  cv.onpointerup=()=>{drag=false};
+  cv.onpointercancel=()=>{drag=false};
+
+  dropKey=e=>{
+    if(!cv.isConnected){document.removeEventListener('keydown',dropKey);dropKey=null;return}
+    if(!getAim())return;
+    if(e.code==='ArrowLeft'||e.key==='a'||e.key==='A'){e.preventDefault();moveBy(-14)}
+    else if(e.code==='ArrowRight'||e.key==='d'||e.key==='D'){e.preventDefault();moveBy(14)}
+    else if(e.code==='ArrowUp'||e.key==='w'||e.key==='W'||e.key==='r'||e.key==='R'){e.preventDefault();rot()}
+    else if(e.code==='Space'||e.code==='ArrowDown'||e.key==='Enter'){e.preventDefault();onDrop()}
+  };
+  document.addEventListener('keydown',dropKey);
+  return{moveBy,rot};
+}
+
+async function dropGame(){
+  stage.innerHTML=`<h1>Tower Drop</h1>
+    <p class="muted">Drop Tetris shapes onto the platform without making anything fall off. Slide with arrow keys or drag, rotate with Up/R, and drop with Space or the buttons below.</p>
+    <button id="go">Play solo</button> <button class="alt" onclick="location.hash='live-drop'">Play live 1v1</button>`;
+  $('#go').onclick=async()=>{
+    stage.innerHTML=`<h1>Tower Drop</h1><p class="muted">Loading physics…</p>`;
+    try{const M=await loadMatter();runSoloDrop(M)}catch(e){stage.innerHTML=`<h1>Error</h1><p class="muted">${esc(e.message)}</p><button onclick="location.hash=''">All games</button>`}
+  };
+}
+
+function runSoloDrop(Matter){
+  stage.innerHTML=`<p class="muted center" id="td-st">Stacked: 0</p>
+    <canvas id="td-cv" width="${DROP_W}" height="${DROP_H}" style="display:block;width:100%;max-width:${DROP_W}px;margin:10px auto;border:1px solid var(--line);border-radius:10px;background:#fff;touch-action:none"></canvas>
+    <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+      <button id="td-l" class="alt" style="margin-top:0">◀</button>
+      <button id="td-r" class="alt" style="margin-top:0">▶</button>
+      <button id="td-rot" class="alt" style="margin-top:0">↻ Rotate</button>
+      <button id="td-drop" style="margin-top:0">Drop</button>
+    </div>`;
+  const cv=$('#td-cv'),ctx=cv.getContext('2d');
+  const world=makeDropWorld(Matter,[]);
+  let score=0,camY=0,settling=false,stillFrames=0,dropSteps=0,dead=false;
+  const pickKind=()=>TETRO_KEYS[Math.floor(Math.random()*TETRO_KEYS.length)];
+  let aim={kind:pickKind(),x:PLAT_X,y:110,rot:0};
+
+  function doDrop(){
+    if(!aim||settling||dead)return;
+    const b=makePieceBody(Matter,aim.kind,aim.x,aim.y,aim.rot*Math.PI/2);
+    world.pieces.push(b);
+    Matter.World.add(world.engine,b);
+    aim=null;settling=true;stillFrames=0;dropSteps=0;
+  }
+  const ctrl=bindDropControls(cv,()=>aim,doDrop);
+  $('#td-l').onclick=()=>ctrl.moveBy(-16);
+  $('#td-r').onclick=()=>ctrl.moveBy(16);
+  $('#td-rot').onclick=ctrl.rot;
+  $('#td-drop').onclick=doDrop;
+
+  function loop(){
+    if(!cv.isConnected)return;
+    const m=getDropMetrics(world.pieces);
+    camY+=(m.targetCamY-camY)*0.12;
+    if(settling&&!dead){
+      Matter.Engine.update(world.engine,1000/60);
+      dropSteps++;
+      if(hasFallen(world.pieces)){
+        dead=true;
+        $('#td-st').textContent=`A block fell! Final score: ${score}`;
+        timer=setTimeout(end,900);
+      }else{
+        const calm=world.pieces.every(b=>b.speed<0.18&&Math.abs(b.angularSpeed)<0.02);
+        stillFrames=calm?stillFrames+1:0;
+        if((dropSteps>40&&stillFrames>=25)||dropSteps>360){
+          settling=false;score++;
+          $('#td-st').textContent=`Stacked: ${score}`;
+          const nm=getDropMetrics(world.pieces);
+          aim={kind:pickKind(),x:PLAT_X,y:nm.spawnY,rot:0};
+        }
+      }
+    }
+    drawDropCanvas(ctx,world.pieces,camY,aim);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  function end(){
+    if(dropKey){document.removeEventListener('keydown',dropKey);dropKey=null}
+    const b=best('drop',score);
+    stage.innerHTML=`<div class="center"><h1>Tower Toppled!</h1><div class="score">${score}</div>
+      <p class="muted">${score===1?'shape':'shapes'} stacked. Your best: ${b}</p>
+      <button id="again">Play again</button> <button class="alt" onclick="location.hash='live-drop'">Play live 1v1</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+    $('#again').onclick=()=>runSoloDrop(Matter);
+  }
+}
+
+/* ---------- Live 1v1 Tower Drop ---------- */
+async function liveDropHub(){
+  if(!sbReady()){
+    stage.innerHTML=`<h1>Live Tower Drop</h1><p class="muted">Add your Supabase keys to <code>game.js</code> first.</p><button class="alt" onclick="location.hash=''">All games</button>`;
+    return;
+  }
+  const s=getSess();
+  if(!s){renderAuth('live-drop');return}
+  stage.innerHTML=`<h1>Live Tower Drop</h1><p class="muted">Loading…</p>`;
+  try{
+    const me=await rpc('get_me');
+    if(me.active_live){
+      const m=await rpc('get_live_drop',{p_match_id:me.active_live.id});
+      if(m.status==='waiting')renderLiveWaiting(m);
+      else if(m.status==='active'){const M=await loadMatter();renderLivePlay(M,m)}
+      else liveDropHub();
+      return;
+    }
+    renderLiveLobby(me);
+  }catch(e){
+    setSess(null);
+    renderAuth('live-drop',e.message);
+  }
+}
+
+function renderLiveLobby(me){
+  stage.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
+      <h1 style="margin:0">Live Tower Drop</h1>
+      <div><strong>${esc(me.username)}</strong> · <strong>${me.tokens} tokens</strong></div>
+    </div>
+    <p class="muted" style="margin-top:10px">Take turns live dropping Tetris shapes onto the same platform. If any shape falls off on your turn, you lose. 30-second turn timer—if time runs out, your piece auto-drops right where it is.</p>
+    <div style="border:1px solid var(--line);border-radius:10px;padding:18px;margin:16px 0">
+      <label for="ld-stake"><strong>Stake</strong></label><br>
+      <select id="ld-stake" style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;margin:6px 0 12px">
+        <option value="0">Free (0 tokens)</option>
+        <option value="10">10 tokens</option>
+        <option value="50" selected>50 tokens</option>
+        <option value="100">100 tokens</option>
+      </select>
+      <p id="ld-err" style="color:#c62828;margin:4px 0"></p>
+      <button id="ld-find" style="margin-top:4px">Find live opponent</button>
+    </div>
+    <button class="alt" onclick="location.hash='drop'">Play solo</button>
+    <button class="alt" onclick="location.hash='versus'">Quick Match</button>
+    <button class="alt" onclick="location.hash=''">All games</button>`;
+  $('#ld-find').onclick=async()=>{
+    const btn=$('#ld-find');btn.disabled=true;btn.textContent='Searching…';$('#ld-err').textContent='';
+    try{
+      await loadMatter();
+      const m=await rpc('find_or_create_live_drop',{p_stake:+$('#ld-stake').value});
+      if(m.status==='waiting')renderLiveWaiting(m);
+      else renderLivePlay(window.Matter,m);
+    }catch(e){$('#ld-err').textContent=e.message;btn.disabled=false;btn.textContent='Find live opponent'}
+  };
+}
+
+function renderLiveWaiting(m){
+  clearAllTimers();
+  stage.innerHTML=`<div class="center">
+    <h1>Waiting for Opponent…</h1>
+    <p class="muted">You created a live Tower Drop match (stake: ${m.stake} tokens). Keep this page open—the game starts the instant another player joins.</p>
+    <p class="muted">Shapes already on board: ${(m.board_state||[]).length}</p>
+    <button id="lw-can" class="alt">Cancel & refund</button>
+  </div>`;
+  $('#lw-can').onclick=async()=>{
+    clearAllTimers();
+    try{await rpc('cancel_live_drop',{p_match_id:m.id});liveDropHub()}catch(e){alert(e.message)}
+  };
+  livePoll=setInterval(async()=>{
+    if(!$('#lw-can')){clearAllTimers();return}
+    try{
+      const nm=await rpc('get_live_drop',{p_match_id:m.id});
+      if(nm.status==='active'){
+        clearAllTimers();
+        const M=await loadMatter();
+        renderLivePlay(M,nm);
+      }else if(nm.status!=='waiting'){
+        clearAllTimers();
+        liveDropHub();
+      }
+    }catch(e){}
+  },1200);
+}
+
+function renderLivePlay(Matter,initMatch){
+  clearAllTimers();
+  let m=initMatch, world=makeDropWorld(Matter,m.board_state), camY=0;
+  let settling=false, stillFrames=0, dropSteps=0, submitting=false, autoDropped=false;
+  let aim=null, turnStartClientMs=Date.now()-(m.turn_elapsed_sec||0)*1000;
+
+  stage.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+      <strong>${esc(m.p1_username)} vs ${esc(m.p2_username)}</strong>
+      <span>Stake: ${m.stake} · <strong id="ld-tmr">30s</strong></span>
+    </div>
+    <p class="center" id="ld-msg" style="margin:8px 0"><strong>&nbsp;</strong></p>
+    <canvas id="ld-cv" width="${DROP_W}" height="${DROP_H}" style="display:block;width:100%;max-width:${DROP_W}px;margin:8px auto;border:1px solid var(--line);border-radius:10px;background:#fff;touch-action:none"></canvas>
+    <div id="ld-ctrls" style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+      <button id="ld-l" class="alt" style="margin-top:0">◀</button>
+      <button id="ld-r" class="alt" style="margin-top:0">▶</button>
+      <button id="ld-rot" class="alt" style="margin-top:0">↻ Rotate</button>
+      <button id="ld-drop" style="margin-top:0">Drop</button>
+    </div>
+    <div class="center" style="margin-top:10px">
+      <button id="ld-claim" class="alt" hidden style="margin-top:0">Opponent disconnected — Claim win</button>
+      <button id="ld-forfeit" class="alt" style="margin-top:0">Forfeit</button>
+    </div>`;
+
+  const cv=$('#ld-cv'),ctx=cv.getContext('2d');
+  const isMyTurn=()=>m.status==='active'&&m.turn_role===m.you_are;
+  const oppName=()=>m.you_are==='p1'?m.p2_username:m.p1_username;
+
+  function syncTurnUi(){
+    const mine=isMyTurn();
+    $('#ld-ctrls').style.opacity=mine&&!settling?'1':'0.4';
+    if(mine){
+      if(!aim&&!settling&&!submitting){
+        const mt=getDropMetrics(world.pieces);
+        aim={kind:m.next_piece,x:PLAT_X,y:mt.spawnY,rot:0};
+        autoDropped=false;
+      }
+      $('#ld-msg').innerHTML=`<strong>Your turn!</strong> Place the ${m.next_piece} shape (${world.pieces.length} stacked).`;
+    }else{
+      aim=null;
+      $('#ld-msg').innerHTML=`<strong>${esc(oppName())}'s turn…</strong> (${world.pieces.length} stacked)`;
+    }
+  }
+  syncTurnUi();
+
+  function triggerDrop(){
+    if(!isMyTurn()||!aim||settling||submitting)return;
+    const mv={kind:aim.kind,aimX:+aim.x.toFixed(1),rot:aim.rot,by:m.you_are};
+    const b=makePieceBody(Matter,aim.kind,aim.x,aim.y,aim.rot*Math.PI/2);
+    world.pieces.push(b);
+    Matter.World.add(world.engine,b);
+    aim=null;settling=true;stillFrames=0;dropSteps=0;
+    $('#ld-ctrls').style.opacity='0.4';
+    $('#ld-msg').innerHTML=`<strong>Dropping…</strong>`;
+    cv._pendingMove=mv;
+  }
+
+  const ctrl=bindDropControls(cv,()=>isMyTurn()&&!settling&&!submitting?aim:null,triggerDrop);
+  $('#ld-l').onclick=()=>{if(isMyTurn())ctrl.moveBy(-16)};
+  $('#ld-r').onclick=()=>{if(isMyTurn())ctrl.moveBy(16)};
+  $('#ld-rot').onclick=()=>{if(isMyTurn())ctrl.rot()};
+  $('#ld-drop').onclick=triggerDrop;
+
+  $('#ld-forfeit').onclick=async()=>{
+    if(!confirm('Forfeit this live match to your opponent?'))return;
+    clearAllTimers();
+    try{await rpc('cancel_live_drop',{p_match_id:m.id});liveDropHub()}catch(e){alert(e.message)}
+  };
+
+  $('#ld-claim').onclick=async()=>{
+    try{
+      const nm=await rpc('claim_live_drop_timeout',{p_match_id:m.id});
+      clearAllTimers();renderLiveResult(nm);
+    }catch(e){alert(e.message)}
+  };
+
+  async function sendTurnResult(fell){
+    submitting=true;
+    $('#ld-msg').innerHTML=`<strong>${fell?'A piece fell!':'Settled.'} Sending move…</strong>`;
+    try{
+      const nm=await rpc('submit_live_drop_move',{
+        p_match_id:m.id,
+        p_turn_num:m.turn_num,
+        p_bodies:serializePieces(world.pieces),
+        p_last_move:cv._pendingMove||{},
+        p_fell:fell
+      });
+      m=nm;settling=false;submitting=false;
+      if(m.status==='done'){clearAllTimers();renderLiveResult(m);return}
+      turnStartClientMs=Date.now()-(m.turn_elapsed_sec||0)*1000;
+      syncTurnUi();
+    }catch(e){
+      submitting=false;settling=false;
+      alert(e.message);
+    }
+  }
+
+  // 30-second countdown: auto-drops at 0 if it's your turn; shows disconnect claim after 42s if waiting
+  liveClock=setInterval(()=>{
+    if(!cv.isConnected){clearAllTimers();return}
+    const elapsed=(Date.now()-turnStartClientMs)/1000;
+    const rem=Math.max(0,Math.ceil(30-elapsed));
+    $('#ld-tmr').textContent=rem+'s';
+    if(isMyTurn()&&!settling&&!submitting&&elapsed>=30&&!autoDropped){
+      autoDropped=true;
+      triggerDrop();
+    }
+    $('#ld-claim').hidden=isMyTurn()||elapsed<42;
+  },250);
+
+  // Poll opponent moves while waiting
+  livePoll=setInterval(async()=>{
+    if(!cv.isConnected){clearAllTimers();return}
+    if(isMyTurn()||settling||submitting)return;
+    try{
+      const nm=await rpc('get_live_drop',{p_match_id:m.id});
+      if(!cv.isConnected)return;
+      if(nm.status==='done'||nm.status==='cancelled'){
+        clearAllTimers();
+        world=makeDropWorld(Matter,nm.board_state);
+        renderLiveResult(nm);
+        return;
+      }
+      if(nm.turn_num!==m.turn_num){
+        m=nm;
+        world=makeDropWorld(Matter,m.board_state);
+        turnStartClientMs=Date.now()-(m.turn_elapsed_sec||0)*1000;
+        syncTurnUi();
+      }
+    }catch(e){}
+  },900);
+
+  function loop(){
+    if(!cv.isConnected)return;
+    const mt=getDropMetrics(world.pieces);
+    camY+=(mt.targetCamY-camY)*0.12;
+    if(settling&&!submitting){
+      Matter.Engine.update(world.engine,1000/60);
+      dropSteps++;
+      if(hasFallen(world.pieces)){
+        sendTurnResult(true);
+      }else{
+        const calm=world.pieces.every(b=>b.speed<0.18&&Math.abs(b.angularSpeed)<0.02);
+        stillFrames=calm?stillFrames+1:0;
+        if((dropSteps>40&&stillFrames>=25)||dropSteps>360){
+          sendTurnResult(false);
+        }
+      }
+    }
+    drawDropCanvas(ctx,world.pieces,camY,aim);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+
+function renderLiveResult(m){
+  clearAllTimers();
+  const meId=m.you_are==='p1'?m.p1_id:m.p2_id;
+  const opp=m.you_are==='p1'?m.p2_username:m.p1_username;
+  if(m.status==='cancelled'){
+    stage.innerHTML=`<div class="center"><h1>Match Cancelled</h1><p class="muted">Stakes were refunded.</p>
+      <button onclick="location.hash='live-drop'">Back to Live Tower Drop</button> <button class="alt" onclick="location.hash=''">All games</button></div>`;
+    return;
+  }
+  const won=m.winner_id===meId;
+  const why=m.winner_reason==='fell'?(won?`${esc(opp)} knocked a piece off the platform!`:'A piece fell off on your turn.')
+    :m.winner_reason==='forfeit'?(won?`${esc(opp)} forfeited.`:'You forfeited.')
+    :(won?`${esc(opp)} disconnected past the turn limit.`:'You timed out disconnected.');
+  stage.innerHTML=`<div class="center">
+    <h1>${won?'You Win!':'You Lost'}</h1>
+    <div class="score">${won?`+${m.stake*2}`:`-${m.stake}`} tokens</div>
+    <p class="muted">${why} (${(m.board_state||[]).length} shapes stacked)</p>
+    <button onclick="location.hash='live-drop'">Play again</button> <button class="alt" onclick="location.hash=''">All games</button>
+  </div>`;
 }
 
 initMenuMatchBox();
