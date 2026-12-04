@@ -1,6 +1,14 @@
 const $=s=>document.querySelector(s), stage=$('#stage');
-let timer=null;
+let timer=null, timeoutId=null;
 const ROUNDS=5;
+
+function clearTimers(){
+  clearInterval(timer);
+  clearTimeout(timer);
+  clearTimeout(timeoutId);
+  timer=null;
+  timeoutId=null;
+}
 
 /* ---------- Supabase Config ---------- */
 const SB_URL='https://rdvjuwqjwtkscmfawemj.supabase.co';
@@ -53,28 +61,65 @@ function scoreMatch(gameIds,scoresA,scoresB){
 
 /* ---------- Supabase HTTP Client ---------- */
 const SB_SESS_KEY='pgs-sb-session';
-function getSess(){try{return JSON.parse(localStorage.getItem(SB_SESS_KEY)||'null')}catch(e){return null}}
-function setSess(s){try{if(s)localStorage.setItem(SB_SESS_KEY,JSON.stringify(s));else localStorage.removeItem(SB_SESS_KEY)}catch(e){}}
-const cleanUser=u=>String(u||'').trim().toLowerCase().replace(/[^a-z0-9_]/g,'').slice(0,20);
-const userEmail=u=>`${cleanUser(u)}@puzzlegame.example`;
+const SB_REM_KEY='pgs-sb-remember';
 
-async function sbAuth(path,body){
+function isRemembered(){
+  try{return localStorage.getItem(SB_REM_KEY)!=='0'}catch(e){return true}
+}
+function setRemembered(v){
+  try{localStorage.setItem(SB_REM_KEY,v?'1':'0')}catch(e){}
+}
+function getSess(){
+  try{
+    const raw=localStorage.getItem(SB_SESS_KEY)||sessionStorage.getItem(SB_SESS_KEY);
+    return raw?JSON.parse(raw):null;
+  }catch(e){return null}
+}
+function setSess(s,remember=isRemembered()){
+  setRemembered(remember);
+  try{
+    localStorage.removeItem(SB_SESS_KEY);
+    sessionStorage.removeItem(SB_SESS_KEY);
+    if(s){
+      const store=remember?localStorage:sessionStorage;
+      store.setItem(SB_SESS_KEY,JSON.stringify(s));
+    }
+  }catch(e){}
+}
+const cleanUser=u=>String(u||'').trim().toLowerCase().replace(/[^a-z0-9_]/g,'').slice(0,20);
+const cleanEmail=e=>String(e||'').trim().toLowerCase();
+const validEmail=e=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
+const authRedirectUrl=()=>`${location.origin}${location.pathname}#versus`;
+
+async function sbAuth(path,body,remember=isRemembered()){
   const r=await fetch(`${SB_URL}/auth/v1/${path}`,{
     method:'POST',
     headers:{'apikey':SB_KEY,'Content-Type':'application/json'},
     body:JSON.stringify(body)
   });
   const d=await r.json().catch(()=>({}));
-  if(!r.ok)throw new Error(d.msg||d.error_description||d.error||'Auth failed');
-  if(d.access_token)setSess({access_token:d.access_token,refresh_token:d.refresh_token});
+  if(!r.ok){
+    const err=new Error(d.msg||d.error_description||d.error||d.message||'Auth failed');
+    err.status=r.status;
+    throw err;
+  }
+  if(d.access_token){
+    setSess({access_token:d.access_token,refresh_token:d.refresh_token},remember);
+  }
   return d;
 }
+
 async function refreshSess(){
   const s=getSess();
-  if(!s||!s.refresh_token){setSess(null);return null}
-  try{return await sbAuth('token?grant_type=refresh_token',{refresh_token:s.refresh_token})}
-  catch(e){setSess(null);return null}
+  if(!s||!s.refresh_token)return null;
+  try{
+    return await sbAuth('token?grant_type=refresh_token',{refresh_token:s.refresh_token});
+  }catch(e){
+    if(e.status===400||e.status===401)setSess(null);
+    return null;
+  }
 }
+
 async function rpc(fn,params={},requireAuth=true){
   if(!sbReady())throw new Error('Supabase keys are not set in game.js yet.');
   let s=getSess();
@@ -92,6 +137,25 @@ async function rpc(fn,params={},requireAuth=true){
   const d=await r.json().catch(()=>({}));
   if(!r.ok)throw new Error(d.message||d.hint||d.error||'Server error');
   return d;
+}
+
+function consumeAuthHash(){
+  const raw=location.hash.slice(1);
+  if(!raw||(!raw.includes('access_token=')&&!raw.includes('refresh_token=')&&!raw.includes('error_description=')))return false;
+  const params=new URLSearchParams(raw);
+  const access_token=params.get('access_token');
+  const refresh_token=params.get('refresh_token');
+  const errDesc=params.get('error_description')||params.get('error');
+  if(access_token){
+    setSess({access_token,refresh_token},isRemembered());
+  }
+  history.replaceState(null,'',location.pathname+location.search+'#versus');
+  if(errDesc&&!access_token){
+    $('#menu').hidden=true; $('#game').hidden=false;
+    renderAuth(decodeURIComponent(errDesc.replace(/\+/g,' ')));
+    return true;
+  }
+  return true;
 }
 
 /* ---------- Match Finish Hook ---------- */
@@ -113,7 +177,12 @@ function finishGame(id,score,renderSoloEnd){
 /* ---------- Router ---------- */
 const games={color:colorGame,size:sizeGame,memory:memoryGame,count:countGame,sequence:sequenceGame,match:matchGame,lock:lockGame};
 function route(){
-  clearInterval(timer);
+  clearTimers();
+  if(lockKey){document.removeEventListener('keydown',lockKey);lockKey=null}
+  if(consumeAuthHash()){
+    activeMatch=null; rng=Math.random;
+    versusHub(); return;
+  }
   const h=location.hash.slice(1);
   if(h==='versus'){
     $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
@@ -169,48 +238,101 @@ function runMatchStep(){
 async function versusHub(){
   if(!sbReady()){
     stage.innerHTML=`<h1>Quick Match</h1>
-      <p class="muted">Paste your Supabase <strong>Project URL</strong> and <strong>anon key</strong> into <code>SB_URL</code> and <code>SB_KEY</code> at the top of <code>game.js</code> to enable random matchmaking and tokens.</p>
+      <p class="muted">Paste your Supabase <strong>Project URL</strong> and <strong>anon/publishable key</strong> into <code>SB_URL</code> and <code>SB_KEY</code> at the top of <code>game.js</code> to enable random matchmaking and tokens.</p>
       <button onclick="location.hash='friend'">Use friend link mode instead</button> <button class="alt" onclick="location.hash=''">All games</button>`;
     return;
   }
-  const s=getSess();
+  let s=getSess();
   if(!s){renderAuth();return}
   stage.innerHTML=`<h1>Quick Match</h1><p class="muted">Loading your account…</p>`;
   try{
+    if(!s.access_token&&s.refresh_token){
+      s=await refreshSess();
+      if(!s||!s.access_token){renderAuth();return}
+    }
     const me=await rpc('get_me');
     const hist=await rpc('get_my_matches');
     renderQuickMatch(me,hist);
   }catch(e){
-    setSess(null);
+    if(/sign in first|jwt|token/i.test(e.message))setSess(null);
     renderAuth(e.message);
   }
 }
 
 function renderAuth(errMsg){
+  const remChecked=isRemembered();
   stage.innerHTML=`<h1>Sign in for Quick Match</h1>
-    <p class="muted">Solo games never need an account. Sign in with a username and password to match with random players and use tokens (new accounts start with 500 tokens).</p>
+    <p class="muted">Solo games never need an account. Sign in with your email and password to match with random players and use tokens (new accounts start with 500 tokens).</p>
     ${errMsg?`<p style="color:#c62828">${esc(errMsg)}</p>`:''}
-    <div style="display:grid;gap:10px;max-width:320px;margin:16px 0">
-      <input id="a-u" type="text" placeholder="Username (letters, numbers, _)" autocomplete="username" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
+    <div style="display:grid;gap:10px;max-width:340px;margin:16px 0">
+      <input id="a-e" type="email" placeholder="Email address" autocomplete="email" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
+      <input id="a-u" type="text" placeholder="Username for new accounts (a-z, 0-9, _)" autocomplete="username" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
       <input id="a-p" type="password" placeholder="Password (min 6 characters)" autocomplete="current-password" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
+      <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;user-select:none">
+        <input id="a-rem" type="checkbox" ${remChecked?'checked':''}> Remember me on this device
+      </label>
     </div>
     <p id="a-err" style="color:#c62828;margin:6px 0"></p>
+    <p id="a-info" style="color:#1b5e20;margin:6px 0"></p>
+    <div id="a-resend-wrap" hidden style="margin:8px 0">
+      <button id="a-resend" class="alt" type="button" style="margin-top:0">Resend verification email</button>
+    </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button id="a-in" style="margin-top:0">Sign in</button>
       <button id="a-up" class="alt" style="margin-top:0">Create account</button>
       <button class="alt" style="margin-top:0" onclick="location.hash=''">All games</button>
     </div>`;
-  const go=async isUp=>{
-    const u=cleanUser($('#a-u').value),p=$('#a-p').value;
-    if(u.length<3){$('#a-err').textContent='Username must be at least 3 letters/numbers.';return}
-    if(p.length<6){$('#a-err').textContent='Password must be at least 6 characters.';return}
-    $('#a-err').textContent='';
-    try{
-      if(isUp)await sbAuth('signup',{email:userEmail(u),password:p,data:{username:u}});
-      else await sbAuth('token?grant_type=password',{email:userEmail(u),password:p});
-      versusHub();
-    }catch(e){$('#a-err').textContent=e.message}
+
+  const showResend=(email,msg)=>{
+    $('#a-info').textContent=msg;
+    const wrap=$('#a-resend-wrap');
+    wrap.hidden=false;
+    $('#a-resend').onclick=async()=>{
+      try{
+        await sbAuth('resend',{type:'signup',email,email_redirect_to:authRedirectUrl()});
+        $('#a-info').textContent=`Verification email resent to ${email}.`;
+      }catch(e){$('#a-err').textContent=e.message}
+    };
   };
+
+  const go=async isUp=>{
+    const email=cleanEmail($('#a-e').value);
+    const u=cleanUser($('#a-u').value);
+    const p=$('#a-p').value;
+    const rem=$('#a-rem').checked;
+    $('#a-err').textContent='';
+    $('#a-info').textContent='';
+    $('#a-resend-wrap').hidden=true;
+
+    if(!validEmail(email)){$('#a-err').textContent='Please enter a valid email address.';return}
+    if(isUp&&u.length<3){$('#a-err').textContent='Username must be at least 3 letters/numbers.';return}
+    if(p.length<6){$('#a-err').textContent='Password must be at least 6 characters.';return}
+
+    try{
+      if(isUp){
+        const res=await sbAuth('signup',{
+          email,
+          password:p,
+          email_redirect_to:authRedirectUrl(),
+          data:u?{username:u}:undefined
+        },rem);
+        if(!res.access_token){
+          showResend(email,'Account created! Check your email and click the verification link before signing in.');
+          return;
+        }
+      }else{
+        await sbAuth('token?grant_type=password',{email,password:p},rem);
+      }
+      versusHub();
+    }catch(e){
+      if(/email not confirmed/i.test(e.message)){
+        showResend(email,'Your email is not verified yet. Check your inbox or resend the link below.');
+      }else{
+        $('#a-err').textContent=e.message;
+      }
+    }
+  };
+
   $('#a-in').onclick=()=>go(false);
   $('#a-up').onclick=()=>go(true);
 }
@@ -691,7 +813,6 @@ function colorGame(){
 }
 
 /* ---------- Size Match ---------- */
-/* [name, emoji, size in meters, what is measured]. Sizes are typical or canon values. */
 const THINGS=[
  ["Paperclip","📎",.033,"length"],["House key","🔑",.06,"length"],["Tennis ball","🎾",.067,"diameter"],["Apple","🍎",.08,"diameter"],
  ["Coffee cup","☕",.095,"height"],["Smartphone","📱",.15,"height"],["Toothbrush","🪥",.18,"length"],["Scissors","✂️",.18,"length"],
@@ -723,9 +844,12 @@ function sizeGame(){
     <button id="go">Start</button>`;
   $('#go').onclick=next;
   function pick(){
+    let tries=0;
     for(;;){
+      tries++;
       const a=THINGS[Math.floor(rng()*THINGS.length)],b=THINGS[Math.floor(rng()*THINGS.length)];
       const r=b[2]/a[2];
+      if(tries>400){if(a!==b)return[a,b,r];}
       if(a===b||used.has(a[0])||used.has(b[0])||r>15||r<1/15||(r>.9&&r<1.1))continue;
       used.add(a[0]);used.add(b[0]);return[a,b,r];
     }
@@ -737,7 +861,6 @@ function sizeGame(){
     if(r>1){T=rnd(.6,1)*cap;F=T/r}else{F=rnd(.6,1)*cap;T=F*r}
     guess(a,b,r,F,T);
   }
-  /* an item box of px by px, with a bracket along the measured side */
   const box=(t,px,id)=>{
     const v=t[3]==='height',g=`<div class="glyph" ${id?`id="${id}"`:''} style="width:${px}px;height:${px}px;font-size:${px*.8}px">${t[1]}</div>`;
     return v?`<div class="row">${g}<div class="dimv" style="height:${px}px"></div></div>`
@@ -781,7 +904,7 @@ function sizeGame(){
 
 /* ---------- Pattern Memory ---------- */
 function memoryGame(){
-  const PER=3,MAXSTRIKES=3; /* patterns per grid size, strikes allowed */
+  const PER=3,MAXSTRIKES=3;
   let size=2,done=0,score=0,strikes=0,lit,k;
   stage.innerHTML=`<h1>Pattern Memory</h1>
     <p class="muted">A grid flashes some lit squares. Once it goes blank, tap the squares that were lit and submit. Solve ${PER} patterns to move up a grid size, starting at 2×2. Each correct pattern scores one point per lit square. ${MAXSTRIKES} wrong answers ends the game.</p>
@@ -836,8 +959,8 @@ function memoryGame(){
 
 /* ---------- Quick Count ---------- */
 function countGame(){
-  const MAXSTRIKES=3,PER=3,MAXSIZE=5; /* strikes allowed, flashes per grid size, last grid size */
-  const flashMs=()=>300+30*(size-2);   /* flash time in ms: 300 on 2x2, a bit longer on bigger grids */
+  const MAXSTRIKES=3,PER=3,MAXSIZE=5;
+  const flashMs=()=>300+30*(size-2);
   let size=2,done=0,round=1,score=0,strikes=0,k=0,last=0,lit=new Set(),finished=false;
   stage.innerHTML=`<h1>Quick Count</h1>
     <p class="muted">Squares light up on a grid for a split second. Count how many were lit and type the number. Every flash has a random number of squares, from 1 up to one less than the whole grid. After ${PER} flashes the grid grows by one size, starting at 2×2 and ending at ${MAXSIZE}×${MAXSIZE}. A correct answer scores the number of lit squares. ${MAXSTRIKES} wrong answers ends the game.</p>
@@ -848,7 +971,7 @@ function countGame(){
     Array.from({length:size*size},(_,i)=>`<button class="cell ${cls(i)}" disabled aria-label="Square ${i+1}"></button>`).join('')}</div>`;
   function ready(){
     const total=size*size;
-    do{k=1+Math.floor(rng()*(total-1))}while(k===last);  /* never the same count twice in a row */
+    do{k=1+Math.floor(rng()*(total-1))}while(k===last);
     last=k;
     lit=new Set();
     while(lit.size<k)lit.add(Math.floor(rng()*total));
@@ -858,7 +981,7 @@ function countGame(){
       stage.innerHTML=status()+grid(()=>'')+`<p class="center muted">Get ready…</p>`;
       timer=setTimeout(()=>{
         stage.innerHTML=status()+grid(i=>lit.has(i)?'on':'')+`<p class="center muted">&nbsp;</p>`;
-        timer=setTimeout(ask,flashMs());
+        timeoutId=setTimeout(ask,flashMs());
       },700);
     };
   }
@@ -923,7 +1046,7 @@ function sequenceGame(){
     timer=setTimeout(function step(){
       if(i>=seq.length){locked=false;$('#sm').classList.remove('locked');say('Your turn');return}
       flash(seq[i],on);i++;
-      timer=setTimeout(step,on+gap);
+      timeoutId=setTimeout(step,on+gap);
     },700);
   }
   function tap(i){
@@ -956,12 +1079,10 @@ function sequenceGame(){
 
 /* ---------- Memory Match ---------- */
 function matchGame(){
-  /* [columns, rows] for each level. Add or remove levels here. Cards must be an even number. */
   const LEVELS=[[2,2],[3,2],[4,2],[4,3],[4,4],[5,4],[6,4],[6,5]];
   const POOL=["🍎","🍌","🍇","🍉","🍓","🍒","🥝","🍕","🚗","🚀","⚽","🎸","🐶","🐱","🐸","🐼","🦊","🌵","🌻","⭐"];
   const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
   let lv=0,totalMoves=0,totalTarget=0;
-  /* Target moves for a level: 2 per pair. A player with a very good memory averages about 1.6 per pair, so this gives 25% breathing room. */
   const target=pairs=>pairs*2;
   const bestLow=v=>{try{const k='pgs-match-moves',b=Math.min(+localStorage.getItem(k)||Infinity,v);localStorage.setItem(k,b);return b}catch(e){return v}};
   stage.innerHTML=`<h1>Memory Match</h1>
@@ -1029,8 +1150,8 @@ function lockGame(){
       <canvas id="lk" class="lock" width="640" height="640" aria-label="Lock Pick game. Tap when the dot is on the bar."></canvas>`;
     const cv=$('#lk'),ctx=cv.getContext('2d');ctx.scale(2,2);
     const C=160,R=110,TAU=Math.PI*2;
-    const START_SPEED=2.0,SPEED_UP=.12,MAX_SPEED=6;   /* radians per second, added per hit, cap */
-    const START_HALF=.32,SHRINK=.01,MIN_HALF=.06;      /* half-width of the bar in radians */
+    const START_SPEED=2.0,SPEED_UP=.12,MAX_SPEED=6;
+    const START_HALF=.32,SHRINK=.01,MIN_HALF=.06;
     let th=-Math.PI/2,dir=1,speed=START_SPEED,hw=START_HALF,score=0,phi=0,state='ready',dead=false,last=0;
     const norm=a=>{a%=TAU;return a<0?a+TAU:a};
     const diff=(a,b)=>{const d=norm(a-b);return d>Math.PI?TAU-d:d};
@@ -1085,3 +1206,10 @@ function lockGame(){
 
 initMenuMatchBox();
 route();
+```[cite: 1]
+
+---
+
+### Quick Checklist Before You Push to GitHub
+* **Supabase Email Provider:** Make sure **Confirm email** is enabled under **Authentication → Providers → Email**, and add your GitHub Pages URL under **Authentication → URL Configuration → Redirect URLs**.
+* **Profile creation trigger:** When signing up with a real email address, `data: { username }` is passed in `raw_user_meta_data`[cite: 1]. Make sure your Supabase `handle_new_user` database trigger reads `new.raw_user_meta_data ->> 'username'` (falling back to a slug/prefix if blank) so your players table gets a clean username.
