@@ -126,9 +126,7 @@ function setSess(s,remember=isRemembered()){
   }catch(e){}
 }
 const cleanUser=u=>String(u||'').trim().toLowerCase().replace(/[^a-z0-9_]/g,'').slice(0,20);
-const cleanEmail=e=>String(e||'').trim().toLowerCase();
-const validEmail=e=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
-const authRedirectUrl=()=>`${location.origin}${location.pathname}#versus`;
+const userToAuthEmail=u=>`${cleanUser(u)}@emerldzz.local`;
 
 async function sbAuth(path,body,remember=isRemembered()){
   const r=await fetch(`${SB_URL}/auth/v1/${path}`,{
@@ -178,45 +176,6 @@ async function rpc(fn,params={},requireAuth=true){
   return d;
 }
 
-function consumeAuthParams(){
-  const qParams=new URLSearchParams(location.search);
-  const authCode=qParams.get('code');
-  const qErr=qParams.get('error_description')||qParams.get('error');
-
-  const raw=location.hash.slice(1);
-  const hasHashAuth=raw&&(raw.includes('access_token=')||raw.includes('refresh_token=')||raw.includes('error_description='));
-  if(!authCode&&!qErr&&!hasHashAuth)return false;
-
-  const hParams=new URLSearchParams(raw);
-  const access_token=hParams.get('access_token');
-  const refresh_token=hParams.get('refresh_token');
-  const errDesc=decodeURIComponent((hParams.get('error_description')||hParams.get('error')||qErr||'').replace(/\+/g,' '));
-
-  if(access_token){
-    setSess({access_token,refresh_token},isRemembered());
-  }
-  history.replaceState(null,'',location.pathname+'#versus');
-
-  if(authCode&&!access_token){
-    $('#menu').hidden=true; $('#game').hidden=false;
-    stage.innerHTML=`<h1>Verifying account…</h1><p class="muted">Completing email sign-in.</p>`;
-    sbAuth('token?grant_type=pkce',{auth_code:authCode})
-      .then(()=>versusHub())
-      .catch(e=>{
-        $('#menu').hidden=true; $('#game').hidden=false;
-        renderAuth(e.message);
-      });
-    return true;
-  }
-
-  if(errDesc&&!access_token){
-    $('#menu').hidden=true; $('#game').hidden=false;
-    renderAuth(errDesc);
-    return true;
-  }
-  return true;
-}
-
 /* ---------- Match Finish Hook ---------- */
 function finishGame(id,score,renderSoloEnd){
   if(lockKey){document.removeEventListener('keydown',lockKey);lockKey=null}
@@ -240,10 +199,6 @@ const games={color:colorGame,size:sizeGame,memory:memoryGame,count:countGame,seq
 function route(){
   clearTimers();
   if(lockKey){document.removeEventListener('keydown',lockKey);lockKey=null}
-  if(consumeAuthParams()){
-    activeMatch=null; clearMatchProgress(); rng=Math.random;
-    versusHub(); return;
-  }
   const h=location.hash.slice(1);
   if(h==='versus'){
     $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
@@ -323,11 +278,10 @@ async function versusHub(){
 function renderAuth(errMsg){
   const remChecked=isRemembered();
   stage.innerHTML=`<h1>Sign in for Quick Match</h1>
-    <p class="muted">Solo games never need an account. Sign in with your email and password to match with random players and use tokens (new accounts start with 500 tokens).</p>
+    <p class="muted">Solo games never need an account. Sign in with your username and password to match with random players and use tokens (new accounts start with 500 tokens).</p>
     ${errMsg?`<p style="color:#c62828">${esc(errMsg)}</p>`:''}
     <div style="display:grid;gap:10px;max-width:340px;margin:16px 0">
-      <input id="a-e" type="email" placeholder="Email address" autocomplete="email" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
-      <input id="a-u" type="text" placeholder="Username for new accounts (a-z, 0-9, _)" autocomplete="username" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
+      <input id="a-u" type="text" placeholder="Username (a-z, 0-9, _)" autocomplete="username" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
       <input id="a-p" type="password" placeholder="Password (min 6 characters)" autocomplete="current-password" style="padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
       <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;user-select:none">
         <input id="a-rem" type="checkbox" ${remChecked?'checked':''}> Remember me on this device
@@ -335,62 +289,39 @@ function renderAuth(errMsg){
     </div>
     <p id="a-err" style="color:#c62828;margin:6px 0"></p>
     <p id="a-info" style="color:#1b5e20;margin:6px 0"></p>
-    <div id="a-resend-wrap" hidden style="margin:8px 0">
-      <button id="a-resend" class="alt" type="button" style="margin-top:0">Resend verification email</button>
-    </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button id="a-in" style="margin-top:0">Sign in</button>
       <button id="a-up" class="alt" style="margin-top:0">Create account</button>
       <button class="alt" style="margin-top:0" onclick="location.hash=''">All games</button>
     </div>`;
 
-  const showResend=(email,msg)=>{
-    $('#a-info').textContent=msg;
-    const wrap=$('#a-resend-wrap');
-    wrap.hidden=false;
-    $('#a-resend').onclick=async()=>{
-      try{
-        await sbAuth('resend',{type:'signup',email,email_redirect_to:authRedirectUrl()});
-        $('#a-info').textContent=`Verification email resent to ${email}.`;
-      }catch(e){$('#a-err').textContent=e.message}
-    };
-  };
-
   const go=async isUp=>{
-    const email=cleanEmail($('#a-e').value);
     const u=cleanUser($('#a-u').value);
     const p=$('#a-p').value;
     const rem=$('#a-rem').checked;
     $('#a-err').textContent='';
     $('#a-info').textContent='';
-    $('#a-resend-wrap').hidden=true;
 
-    if(!validEmail(email)){$('#a-err').textContent='Please enter a valid email address.';return}
-    if(isUp&&u.length<3){$('#a-err').textContent='Username must be at least 3 letters/numbers.';return}
+    if(u.length<3){$('#a-err').textContent='Username must be at least 3 letters/numbers.';return}
     if(p.length<6){$('#a-err').textContent='Password must be at least 6 characters.';return}
 
+    const authEmail=userToAuthEmail(u);
     try{
       if(isUp){
         const res=await sbAuth('signup',{
-          email,
+          email:authEmail,
           password:p,
-          email_redirect_to:authRedirectUrl(),
-          data:u?{username:u}:undefined
+          data:{username:u}
         },rem);
         if(!res.access_token){
-          showResend(email,'Account created! Check your email and click the verification link before signing in.');
-          return;
+          await sbAuth('token?grant_type=password',{email:authEmail,password:p},rem);
         }
       }else{
-        await sbAuth('token?grant_type=password',{email,password:p},rem);
+        await sbAuth('token?grant_type=password',{email:authEmail,password:p},rem);
       }
       versusHub();
     }catch(e){
-      if(/email not confirmed/i.test(e.message)){
-        showResend(email,'Your email is not verified yet. Check your inbox or resend the link below.');
-      }else{
-        $('#a-err').textContent=e.message;
-      }
+      $('#a-err').textContent=e.message;
     }
   };
 
