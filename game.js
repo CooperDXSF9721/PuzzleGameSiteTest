@@ -45,6 +45,45 @@ const GAME_META={
 const GAME_IDS=Object.keys(GAME_META);
 let activeMatch=null;
 
+const MATCH_PROG_KEY='pgs-match-progress';
+function saveMatchProgress(){
+  if(!activeMatch)return;
+  try{
+    sessionStorage.setItem(MATCH_PROG_KEY,JSON.stringify({
+      type:activeMatch.type,
+      id:activeMatch.id||null,
+      role:activeMatch.role||null,
+      stake:activeMatch.stake??null,
+      seed:activeMatch.seed,
+      queue:activeMatch.queue,
+      idx:activeMatch.idx,
+      scores:activeMatch.scores
+    }));
+  }catch(e){}
+}
+function loadMatchProgress(matchId){
+  try{
+    const raw=sessionStorage.getItem(MATCH_PROG_KEY);
+    if(!raw)return null;
+    const p=JSON.parse(raw);
+    if(!p||!Array.isArray(p.queue)||typeof p.idx!=='number')return null;
+    if(matchId!=null&&p.id!==matchId)return null;
+    return p;
+  }catch(e){return null}
+}
+function clearMatchProgress(){
+  try{sessionStorage.removeItem(MATCH_PROG_KEY)}catch(e){}
+}
+
+function shuffleArray(arr){
+  const copy=arr.slice();
+  for(let i=copy.length-1;i>0;i--){
+    const j=Math.floor(Math.random()*(i+1));
+    [copy[i],copy[j]]=[copy[j],copy[i]];
+  }
+  return copy;
+}
+
 function best(key,val){try{const k='pgs-'+key;const b=Math.max(+localStorage.getItem(k)||0,val);localStorage.setItem(k,b);return b}catch(e){return val}}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function compareGameScore(id,a,b){if(a===b)return 'tie';return GAME_META[id].higherIsBetter?(a>b?'a':'b'):(a<b?'a':'b')}
@@ -165,6 +204,8 @@ function finishGame(id,score,renderSoloEnd){
   activeMatch.scores[id]=score;
   activeMatch.idx++;
   const done=activeMatch.idx>=activeMatch.queue.length;
+  if(done)clearMatchProgress();
+  else saveMatchProgress();
   const nextName=done?'':GAME_META[activeMatch.queue[activeMatch.idx]].name;
   stage.innerHTML=`<div class="center">
     <p class="muted">${GAME_META[id].name} complete (${activeMatch.idx} of ${activeMatch.queue.length})</p>
@@ -180,26 +221,26 @@ function route(){
   clearTimers();
   if(lockKey){document.removeEventListener('keydown',lockKey);lockKey=null}
   if(consumeAuthHash()){
-    activeMatch=null; rng=Math.random;
+    activeMatch=null; clearMatchProgress(); rng=Math.random;
     versusHub(); return;
   }
   const h=location.hash.slice(1);
   if(h==='versus'){
     $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
-    activeMatch=null; rng=Math.random;
+    activeMatch=null; clearMatchProgress(); rng=Math.random;
     versusHub(); return;
   }
   if(h==='admin'){
     $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
-    activeMatch=null; rng=Math.random;
+    activeMatch=null; clearMatchProgress(); rng=Math.random;
     adminScreen(); return;
   }
   if(h==='friend'||h.startsWith('friend=')){
     $('#menu').hidden=true; $('#game').hidden=false; window.scrollTo(0,0);
-    activeMatch=null; rng=Math.random;
+    activeMatch=null; clearMatchProgress(); rng=Math.random;
     friendScreen(h.startsWith('friend=')?decodeMatch(h.slice(7)):null); return;
   }
-  activeMatch=null; rng=Math.random;
+  activeMatch=null; clearMatchProgress(); rng=Math.random;
   const g=games[h];
   $('#menu').hidden=!!g; $('#game').hidden=!g;
   window.scrollTo(0,0);
@@ -339,14 +380,16 @@ function renderAuth(errMsg){
 
 function renderQuickMatch(me,hist){
   const act=me.active_match;
+  const saved=act?loadMatchProgress(act.id):null;
   stage.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
       <h1 style="margin:0">Quick Match</h1>
       <div><strong>${esc(me.username)}</strong> · <strong>${me.tokens} tokens</strong> · <span class="muted">${me.wins}W-${me.losses}L-${me.ties}T</span></div>
     </div>
+    <p id="qm-err" style="color:#c62828;margin:8px 0 0"></p>
     ${act?`<div style="border:2px solid var(--ink);border-radius:10px;padding:16px;margin:16px 0;background:var(--soft)">
         <p style="margin:0 0 8px"><strong>Match in progress</strong> (${act.mode==='random1'?'1 random game':'3 random games'} · stake ${act.stake} tokens · going ${act.role==='p2'?'2nd':'1st'})</p>
-        <p class="muted" style="margin:0 0 12px">Games: ${act.games.map(g=>GAME_META[g].name).join(', ')}</p>
-        <button id="qm-res" style="margin-top:0">Resume match</button>
+        <p class="muted" style="margin:0 0 12px">Games: ${act.games.map(g=>GAME_META[g].name).join(', ')}${saved&&saved.idx>0&&saved.idx<act.games.length?` · Saved at ${saved.idx} of ${act.games.length}`:''}</p>
+        <button id="qm-res" style="margin-top:0">${saved&&saved.idx>0&&saved.idx<act.games.length?`Resume at ${GAME_META[act.games[saved.idx]].name}`:'Resume match'}</button>
         <button id="qm-can" class="alt" style="margin-top:0">${act.role==='p1'?'Cancel & refund':'Forfeit match'}</button>
       </div>`:`
       <div style="border:1px solid var(--line);border-radius:10px;padding:18px;margin:16px 0">
@@ -367,7 +410,6 @@ function renderQuickMatch(me,hist){
             </select>
           </div>
         </div>
-        <p id="qm-err" style="color:#c62828;margin:4px 0"></p>
         <button id="qm-find" style="margin-top:4px">Find random match</button>
       </div>`}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px">
@@ -388,30 +430,41 @@ function renderQuickMatch(me,hist){
         </div>
       </div>`).join('')}</div>`:`<p class="muted">No matches yet.</p>`}`;
 
+  const setQmErr=msg=>{$('#qm-err').textContent=msg};
+
   if(act){
     $('#qm-res').onclick=()=>{
-      activeMatch={type:'sb',id:act.id,role:act.role,stake:act.stake,seed:act.seed,queue:act.games,idx:0,scores:{}};
+      const curSaved=loadMatchProgress(act.id);
+      activeMatch=curSaved&&curSaved.idx<act.games.length
+        ?{...curSaved,type:'sb',id:act.id,role:act.role,stake:act.stake,seed:act.seed,queue:act.games}
+        :{type:'sb',id:act.id,role:act.role,stake:act.stake,seed:act.seed,queue:act.games,idx:0,scores:{}};
+      saveMatchProgress();
       runMatchStep();
     };
     $('#qm-can').onclick=async()=>{
-      if(act.role==='p2'&&!confirm('Forfeit this match to your opponent?'))return;
-      try{await rpc('cancel_my_match',{p_match_id:act.id});versusHub()}catch(e){alert(e.message)}
+      const btn=$('#qm-can');
+      if(act.role==='p2'&&!btn.dataset.confirmed){
+        btn.dataset.confirmed='1';
+        btn.textContent='Click again to forfeit';
+        return;
+      }
+      try{await rpc('cancel_my_match',{p_match_id:act.id});clearMatchProgress();versusHub()}catch(e){setQmErr(e.message)}
     };
   }else{
     $('#qm-find').onclick=async()=>{
-      const btn=$('#qm-find');btn.disabled=true;btn.textContent='Matching…';$('#qm-err').textContent='';
+      const btn=$('#qm-find');btn.disabled=true;btn.textContent='Matching…';setQmErr('');
       try{
         const m=await rpc('find_or_create_match',{p_mode:$('#qm-mode').value,p_stake:+$('#qm-stake').value});
         showSbMatchReady(m);
-      }catch(e){$('#qm-err').textContent=e.message;btn.disabled=false;btn.textContent='Find random match'}
+      }catch(e){setQmErr(e.message);btn.disabled=false;btn.textContent='Find random match'}
     };
   }
   $('#qm-ref').onclick=versusHub;
   $('#qm-ad').onclick=()=>{location.hash='admin'};
-  $('#qm-out').onclick=()=>{setSess(null);versusHub()};
+  $('#qm-out').onclick=()=>{clearMatchProgress();setSess(null);versusHub()};
   stage.querySelectorAll('.h-view').forEach(b=>b.onclick=()=>renderSbSummary(hist[+b.dataset.i]));
   stage.querySelectorAll('.h-can').forEach(b=>b.onclick=async()=>{
-    try{await rpc('cancel_my_match',{p_match_id:b.dataset.id});versusHub()}catch(e){alert(e.message)}
+    try{await rpc('cancel_my_match',{p_match_id:b.dataset.id});clearMatchProgress();versusHub()}catch(e){setQmErr(e.message)}
   });
 }
 
@@ -432,6 +485,7 @@ function showSbMatchReady(m){
   </div>`;
   $('#qm-go').onclick=()=>{
     activeMatch={type:'sb',id:m.id,role:m.role,stake:m.stake,seed:m.seed,queue:m.games,idx:0,scores:{}};
+    saveMatchProgress();
     runMatchStep();
   };
 }
@@ -448,6 +502,7 @@ function statusLabel(m){
 async function submitSbMatch(){
   rng=Math.random;
   const m=activeMatch;
+  clearMatchProgress();
   stage.innerHTML=`<h1>Submitting scores…</h1><p class="muted">Saving your run to the server.</p>`;
   try{
     const res=await rpc('submit_match_scores',{p_match_id:m.id,p_scores:m.scores});
@@ -537,6 +592,7 @@ function renderAdminDash(d){
         <button class="alt" style="margin-top:0" onclick="location.hash=''">All games</button>
       </div>
     </div>
+    <p id="ad-msg" style="color:#c62828;margin:8px 0 0"></p>
     <div style="border:1px solid var(--line);border-radius:10px;padding:16px;margin:14px 0;background:var(--soft)">
       ${d.me?`<strong>Your account:</strong> ${esc(d.me.username)} · <strong>${d.me.tokens} tokens</strong> (${d.me.wins}W-${d.me.losses}L-${d.me.ties}T)`:
         `<span class="muted">Not signed into a player account. <a href="#versus">Sign in</a> to also see your own token amount here.</span>`}
@@ -567,18 +623,21 @@ function renderAdminDash(d){
         <strong>${p.tokens} tokens</strong>
       </div>`).join('')||'<span class="muted">No players yet.</span>'}
     </div>`;
+  const setAdMsg=msg=>{$('#ad-msg').textContent=msg};
   $('#ad-ref').onclick=adminScreen;
   $('#ad-lock').onclick=()=>{adminPw='';sessionStorage.removeItem('pgs-admin-pw');adminScreen()};
   const adj=async mode=>{
+    setAdMsg('');
     try{
       await rpc('admin_adjust_tokens',{p_admin_pw:adminPw,p_username:$('#t-user').value,p_amount:+$('#t-amt').value||0,p_mode:mode},false);
       adminScreen();
-    }catch(e){alert(e.message)}
+    }catch(e){setAdMsg(e.message)}
   };
   $('#t-add').onclick=()=>adj('add');
   $('#t-set').onclick=()=>adj('set');
   stage.querySelectorAll('.ad-can').forEach(b=>b.onclick=async()=>{
-    try{await rpc('admin_cancel_match',{p_admin_pw:adminPw,p_match_id:b.dataset.id},false);adminScreen()}catch(e){alert(e.message)}
+    setAdMsg('');
+    try{await rpc('admin_cancel_match',{p_admin_pw:adminPw,p_match_id:b.dataset.id},false);adminScreen()}catch(e){setAdMsg(e.message)}
   });
 }
 
@@ -626,6 +685,7 @@ function friendScreen(challenge){
   const initGames=challenge?new Set(challenge.games):new Set(['color','size','memory']);
   stage.innerHTML=`<h1>Challenge a Friend</h1>
     <p class="muted">Pick which games to play and a shared seed, or paste a friend's link/code below.</p>
+    <p id="fr-err" style="color:#c62828;margin:6px 0"></p>
     <div style="display:flex;gap:8px;align-items:center;margin:12px 0 18px">
       <input id="f-in" type="text" placeholder="Paste friend's challenge link or code" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:14px">
       <button id="f-open" class="alt" style="margin-top:0">Open</button>
@@ -652,19 +712,22 @@ function friendScreen(challenge){
       </div>
     </div>
     <button id="m-start">Start challenge</button> <button class="alt" onclick="location.hash=''">All games</button>`;
+  const setFrErr=msg=>{$('#fr-err').textContent=msg};
   $('#f-open').onclick=()=>{
+    setFrErr('');
     const d=decodeMatch($('#f-in').value);
-    if(!d){alert('That does not look like a valid challenge link or code.');return}
+    if(!d){setFrErr('That does not look like a valid challenge link or code.');return}
     location.hash='friend='+encodeMatch(d);
   };
   $('#m-rnd').onclick=()=>{$('#m-seed').value=randomSeed()};
   const setChecks=ids=>stage.querySelectorAll('#m-list input').forEach(c=>{c.checked=ids.includes(c.value)});
   $('#p-all').onclick=()=>setChecks(GAME_IDS);
-  $('#p-3').onclick=()=>{const a=GAME_IDS.slice().sort(()=>Math.random()-.5);setChecks(a.slice(0,3))};
+  $('#p-3').onclick=()=>setChecks(shuffleArray(GAME_IDS).slice(0,3));
   $('#p-1').onclick=()=>setChecks([GAME_IDS[Math.floor(Math.random()*GAME_IDS.length)]]);
   $('#m-start').onclick=()=>{
+    setFrErr('');
     const queue=[...stage.querySelectorAll('#m-list input:checked')].map(c=>c.value);
-    if(!queue.length){alert('Pick at least one game.');return}
+    if(!queue.length){setFrErr('Pick at least one game.');return}
     const seed=cleanSeed($('#m-seed').value)||randomSeed();
     activeMatch={type:'friend',seed,queue,idx:0,scores:{},opponent:null};
     runMatchStep();
@@ -688,6 +751,7 @@ function showFriendDone(){
       <button id="m-copy" type="button" style="margin-top:0">Copy</button>
     </div>
     <p style="margin:14px 0 4px"><strong>Compare when your friend finishes</strong></p>
+    <p id="fd-err" style="color:#c62828;margin:4px 0"></p>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px">
       <input id="m-opp" type="text" placeholder="Paste friend's result code" style="flex:1;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;font-size:14px">
       <button id="m-cmp" type="button" style="margin-top:0">Compare</button>
@@ -698,8 +762,9 @@ function showFriendDone(){
     try{await navigator.clipboard.writeText(inp.value);$('#m-copy').textContent='Copied'}catch(e){}
   };
   $('#m-cmp').onclick=()=>{
+    $('#fd-err').textContent='';
     const opp=decodeMatch($('#m-opp').value);
-    if(!opp||!opp.scores||opp.seed!==m.seed||opp.games.join(',')!==m.queue.join(',')){alert('Result code does not match this seed and game list.');return}
+    if(!opp||!opp.scores||opp.seed!==m.seed||opp.games.join(',')!==m.queue.join(',')){$('#fd-err').textContent='Result code does not match this seed and game list.';return}
     renderFriendScorecard(m.queue,m.scores,opp.scores,null);
   };
 }
@@ -727,7 +792,7 @@ function renderFriendScorecard(queue,myScores,oppScores,myCode){
     const inp=$('#b-code');inp.select();
     try{await navigator.clipboard.writeText(inp.value);$('#b-copy').textContent='Copied'}catch(e){}
   };
-  $('#m-again').onclick=()=>{activeMatch=null;location.hash='friend'};
+  $('#m-again').onclick=()=>{activeMatch=null;clearMatchProgress();location.hash='friend'};
 }
 
 /* ---------- Color Match ---------- */
@@ -1206,10 +1271,4 @@ function lockGame(){
 
 initMenuMatchBox();
 route();
-```[cite: 1]
-
----
-
-### Quick Checklist Before You Push to GitHub
-* **Supabase Email Provider:** Make sure **Confirm email** is enabled under **Authentication → Providers → Email**, and add your GitHub Pages URL under **Authentication → URL Configuration → Redirect URLs**.
-* **Profile creation trigger:** When signing up with a real email address, `data: { username }` is passed in `raw_user_meta_data`[cite: 1]. Make sure your Supabase `handle_new_user` database trigger reads `new.raw_user_meta_data ->> 'username'` (falling back to a slug/prefix if blank) so your players table gets a clean username.
+```[cite: 2]
