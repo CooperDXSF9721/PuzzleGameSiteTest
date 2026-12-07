@@ -178,20 +178,40 @@ async function rpc(fn,params={},requireAuth=true){
   return d;
 }
 
-function consumeAuthHash(){
+function consumeAuthParams(){
+  const qParams=new URLSearchParams(location.search);
+  const authCode=qParams.get('code');
+  const qErr=qParams.get('error_description')||qParams.get('error');
+
   const raw=location.hash.slice(1);
-  if(!raw||(!raw.includes('access_token=')&&!raw.includes('refresh_token=')&&!raw.includes('error_description=')))return false;
-  const params=new URLSearchParams(raw);
-  const access_token=params.get('access_token');
-  const refresh_token=params.get('refresh_token');
-  const errDesc=params.get('error_description')||params.get('error');
+  const hasHashAuth=raw&&(raw.includes('access_token=')||raw.includes('refresh_token=')||raw.includes('error_description='));
+  if(!authCode&&!qErr&&!hasHashAuth)return false;
+
+  const hParams=new URLSearchParams(raw);
+  const access_token=hParams.get('access_token');
+  const refresh_token=hParams.get('refresh_token');
+  const errDesc=decodeURIComponent((hParams.get('error_description')||hParams.get('error')||qErr||'').replace(/\+/g,' '));
+
   if(access_token){
     setSess({access_token,refresh_token},isRemembered());
   }
-  history.replaceState(null,'',location.pathname+location.search+'#versus');
+  history.replaceState(null,'',location.pathname+'#versus');
+
+  if(authCode&&!access_token){
+    $('#menu').hidden=true; $('#game').hidden=false;
+    stage.innerHTML=`<h1>Verifying account…</h1><p class="muted">Completing email sign-in.</p>`;
+    sbAuth('token?grant_type=pkce',{auth_code:authCode})
+      .then(()=>versusHub())
+      .catch(e=>{
+        $('#menu').hidden=true; $('#game').hidden=false;
+        renderAuth(e.message);
+      });
+    return true;
+  }
+
   if(errDesc&&!access_token){
     $('#menu').hidden=true; $('#game').hidden=false;
-    renderAuth(decodeURIComponent(errDesc.replace(/\+/g,' ')));
+    renderAuth(errDesc);
     return true;
   }
   return true;
@@ -220,7 +240,7 @@ const games={color:colorGame,size:sizeGame,memory:memoryGame,count:countGame,seq
 function route(){
   clearTimers();
   if(lockKey){document.removeEventListener('keydown',lockKey);lockKey=null}
-  if(consumeAuthHash()){
+  if(consumeAuthParams()){
     activeMatch=null; clearMatchProgress(); rng=Math.random;
     versusHub(); return;
   }
@@ -380,6 +400,7 @@ function renderAuth(errMsg){
 
 function renderQuickMatch(me,hist){
   const act=me.active_match;
+  if(!act)clearMatchProgress();
   const saved=act?loadMatchProgress(act.id):null;
   stage.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
       <h1 style="margin:0">Quick Match</h1>
@@ -1213,7 +1234,10 @@ function lockGame(){
   function run(){
     stage.innerHTML=`<p class="muted center" id="st">Tap the ring (or press space) to begin.</p>
       <canvas id="lk" class="lock" width="640" height="640" aria-label="Lock Pick game. Tap when the dot is on the bar."></canvas>`;
-    const cv=$('#lk'),ctx=cv.getContext('2d');ctx.scale(2,2);
+    const cv=$('#lk'),ctx=cv.getContext('2d');
+    const dpr=Math.min(2,window.devicePixelRatio||1);
+    cv.width=320*dpr;cv.height=320*dpr;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
     const C=160,R=110,TAU=Math.PI*2;
     const START_SPEED=2.0,SPEED_UP=.12,MAX_SPEED=6;
     const START_HALF=.32,SHRINK=.01,MIN_HALF=.06;
@@ -1271,4 +1295,3 @@ function lockGame(){
 
 initMenuMatchBox();
 route();
-```[cite: 2]
